@@ -187,4 +187,4 @@ Run one with `kova examples/hello.kova` or `cargo run --release -- examples/hell
 
 ## Watermark and project information
 
-The author watermark is intentionally retained as **Made By Nibir Baruah**. It appears in the command banner, `--version`, `--about`, and `about()`; the current Rust version is `2.0.0`.
+The author watermark is intentionally retained as **Made By Nibir Baruah**. It appears in the command banner, `--version`, `--about`, and `about()`; the current Rust version is `2.0.1`.
