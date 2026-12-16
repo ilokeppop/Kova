@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "1.3.0";
+const VERSION: &str = "2.0.0";
 const AUTHOR: &str = "Nibir Baruah";
 const WATERMARK: &str = "Made By Nibir Baruah";
 const MAX_STEPS: usize = 2_000_000;
