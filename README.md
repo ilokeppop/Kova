@@ -132,9 +132,48 @@ end
 
 Implemented syntax includes variables and constants; numbers, text, booleans, null, lists and dictionaries; arithmetic, comparisons, membership and boolean operators; `if / elif / else`, `while`, `for`, `repeat`, `break` and `continue`; named functions and expression lambdas; `try / catch / throw`; imports; f-text interpolation; and syntax-check, REPL, and demo modes.
 
-The built-in library includes common text and numeric helpers, list/dictionary operations, `map`, `filter`, `reduce`, file I/O, JSON, environment access, regular expressions, and time utilities. See `src/main.rs` for the current built-in function set.
+The built-in library includes common text and numeric helpers, list/dictionary operations, `map`, `filter`, `reduce`, file I/O, JSON, environment access, regular expressions, time utilities, HTTP requests, and Discord/Telegram bot APIs.
 
-> **Compatibility note:** this is the native Rust port. Network request helpers and Discord/Telegram bot integrations from the earlier Python release have not been ported, and some less-common legacy built-ins may not yet be available. The previous `kova.py` implementation remains available in this repository's Git history; programs relying on those APIs can use that revision or be adapted.
+## HTTP requests
+
+`http_get(url, headers?)`, `http_post(url, body?, headers?)`, and `http(method, url, body?, headers?)` return a dictionary with `status`, `ok`, `body`, `json`, and lower-case `headers` fields. Dictionary/list request bodies are sent as JSON; other bodies are sent as text. HTTP error responses (such as 404) are returned normally, while connection and timeout errors raise a Kova runtime error. `discord_webhook(url, text)` posts a Discord webhook message and returns its HTTP status.
+
+```text
+let response = http_get("https://api.example.com/status")
+if response.ok then
+  print response.json
+else
+  print "HTTP status:", response.status, response.body
+end
+
+let created = http_post("https://api.example.com/items", {"name": "Kova"})
+```
+
+## Discord and Telegram bots
+
+Set `TELEGRAM_BOT_TOKEN` or `DISCORD_TOKEN` in the environment, or pass a token to `telegram(token)` / `discord(token, intents?)`. The alternate environment names `TELEGRAM_TOKEN` and `DISCORD_BOT_TOKEN` are also accepted. Bot requests use Telegram long polling and Discord Gateway v10; the interpreter remains inside `bot_run(bot)` until `bot_stop(bot)` is called or the process is interrupted. Optional endpoint overrides are `KOVA_TELEGRAM_API`, `KOVA_DISCORD_API`, and `KOVA_DISCORD_GATEWAY` (useful for compatible gateways and local mock testing).
+
+```text
+let bot = telegram()
+
+on bot "ready" as info
+  print "Connected to Telegram as", info.name
+end
+
+on bot "!ping" as message
+  reply(message, "pong")
+end
+
+every bot 3600
+  print "Bot is still running"
+end
+
+bot_run(bot)
+```
+
+Supported event keys are `"ready"`, `"message"`, `"command"`, and command-specific keys such as `"!ping"` or `"/start"`; `bot_on(bot, event, fn)` and `bot_every(bot, seconds, fn)` provide equivalent function-based registration. A message handler receives a dictionary containing the text, parsed command and arguments, platform, message/chat/author identifiers, mention flags, and its `bot` handle. Messaging helpers are `send(bot, chat, text)`, `send_embed(bot, chat, embed)`, `reply(message, text)`, `reply_embed(message, embed)`, `typing(message)`, `react(message, emoji)`, and `delete_message(message)`. Embeds accept a description string or a dictionary with title, description, fields, footer, image, URL, and (on Discord) color.
+
+Some less-common legacy built-ins may not yet be available. The earlier Python implementation remains available in this repository's Git history for reference.
 
 ## Examples
 
@@ -148,4 +187,4 @@ Run one with `kova examples/hello.kova` or `cargo run --release -- examples/hell
 
 ## Watermark and project information
 
-The author watermark is intentionally retained as **Made By Nibir Baruah**. It appears in the command banner, `--version`, `--about`, and `about()`; the Rust release version is `2.0.0`.
+The author watermark is intentionally retained as **Made By Nibir Baruah**. It appears in the command banner, `--version`, `--about`, and `about()`; the current Rust version is `2.0.0`.

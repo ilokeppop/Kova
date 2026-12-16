@@ -4,9 +4,14 @@ use serde_json::{json, Value as JsonValue};
 use std::cell::RefCell;
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const VERSION: &str = "2.0.0";
@@ -49,6 +54,8 @@ enum Stmt {
     Break,
     Continue,
     Func(String, Vec<String>, Vec<Stmt>),
+    On(Expr, Expr, String, Vec<Stmt>),
+    Every(Expr, Expr, Vec<Stmt>),
     Return(Option<Expr>),
     Throw(Expr),
     Try(Vec<Stmt>, String, Vec<Stmt>),
@@ -64,6 +71,7 @@ enum Value {
     List(Rc<RefCell<Vec<Value>>>),
     Dict(Rc<RefCell<Vec<(Value, Value)>>>),
     Func(Rc<Function>),
+    Bot(BotHandle),
 }
 #[derive(Clone, Debug)]
 struct Function {
@@ -84,6 +92,41 @@ struct Frame {
     parent: Option<Env>,
 }
 type Env = Rc<RefCell<Frame>>;
+
+#[derive(Clone)]
+struct BotHandle(Rc<RefCell<Bot>>);
+impl std::fmt::Debug for BotHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Bot")
+            .field(&self.0.borrow().platform)
+            .finish()
+    }
+}
+#[derive(Debug)]
+struct BotEvent {
+    kind: String,
+    data: JsonValue,
+}
+#[derive(Debug)]
+struct BotTimer {
+    interval: Duration,
+    next: Instant,
+    function: Rc<Function>,
+}
+struct Bot {
+    platform: String,
+    token: String,
+    api: String,
+    gateway: String,
+    intents: u64,
+    me: JsonValue,
+    handlers: Vec<(String, Rc<Function>)>,
+    timers: Vec<BotTimer>,
+    tx: Sender<BotEvent>,
+    rx: Receiver<BotEvent>,
+    stop: Arc<AtomicBool>,
+    started: bool,
+}
 #[derive(Debug)]
 struct KError {
     line: usize,
@@ -140,6 +183,7 @@ fn truth(v: &Value) -> bool {
         Value::Str(s) => !s.is_empty(),
         Value::List(x) => !x.borrow().is_empty(),
         Value::Dict(x) => !x.borrow().is_empty(),
+        Value::Bot(_) => true,
         _ => true,
     }
 }
@@ -172,6 +216,7 @@ fn show(v: &Value, nested: bool) -> String {
                 .join(", ")
         ),
         Value::Func(f) => format!("<function {}>", f.name),
+        Value::Bot(b) => format!("<{} bot>", b.0.borrow().platform),
     }
 }
 fn number_string(n: f64) -> String {
@@ -187,6 +232,7 @@ fn same(a: &Value, b: &Value) -> bool {
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Num(x), Value::Num(y)) => x == y,
         (Value::Str(x), Value::Str(y)) => x == y,
+        (Value::Bot(x), Value::Bot(y)) => Rc::ptr_eq(&x.0, &y.0),
         (Value::List(x), Value::List(y)) => {
             Rc::ptr_eq(x, y)
                 || (x.borrow().len() == y.borrow().len()
@@ -257,6 +303,997 @@ enum TK {
 struct Token {
     t: TK,
     line: usize,
+}
+fn http_client() -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .user_agent(format!("Kova/{}", VERSION))
+        .build()
+        .map_err(|e| e.to_string())
+}
+fn network_request(
+    client: &reqwest::blocking::Client,
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<Vec<u8>>,
+    timeout: Duration,
+) -> Result<(u16, String, JsonValue, Vec<(String, String)>), String> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("the URL must start with http:// or https://".into());
+    }
+    let m = reqwest::Method::from_bytes(method.to_uppercase().as_bytes())
+        .map_err(|e| format!("invalid HTTP method: {}", e))?;
+    let mut req = client.request(m, url).timeout(timeout);
+    for (k, v) in headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    if let Some(body) = body {
+        req = req.body(body);
+    }
+    let mut response = req.send().map_err(|e| format!("network problem: {}", e))?;
+    let status = response.status().as_u16();
+    let hdrs = response
+        .headers()
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.as_str().to_ascii_lowercase(),
+                v.to_str().unwrap_or("").to_owned(),
+            )
+        })
+        .collect();
+    let mut bytes = Vec::new();
+    response
+        .by_ref()
+        .take(10_000_000)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("network problem: {}", e))?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let parsed = serde_json::from_str(&text).unwrap_or(JsonValue::Null);
+    Ok((status, text, parsed, hdrs))
+}
+fn http_response_value(
+    status: u16,
+    text: String,
+    parsed: JsonValue,
+    headers: Vec<(String, String)>,
+) -> Value {
+    let out = Value::Dict(Rc::new(RefCell::new(Vec::new())));
+    dict_put(&out, Value::Str("status".into()), Value::Num(status as f64));
+    dict_put(
+        &out,
+        Value::Str("ok".into()),
+        Value::Bool((200..300).contains(&status)),
+    );
+    dict_put(&out, Value::Str("body".into()), Value::Str(text));
+    dict_put(&out, Value::Str("json".into()), from_json(parsed));
+    let hs = Value::Dict(Rc::new(RefCell::new(Vec::new())));
+    for (k, v) in headers {
+        dict_put(&hs, Value::Str(k), Value::Str(v));
+    }
+    dict_put(&out, Value::Str("headers".into()), hs);
+    out
+}
+fn http_value(
+    method: &str,
+    url: &str,
+    headers: Option<&Value>,
+    body: Option<&Value>,
+    timeout: Duration,
+) -> KResult<Value> {
+    let mut hs = match headers {
+        Some(Value::Dict(d)) => d
+            .borrow()
+            .iter()
+            .map(|(k, v)| (show(k, false), show(v, false)))
+            .collect::<Vec<_>>(),
+        Some(Value::Null) | None => Vec::new(),
+        _ => return Err(err(1, "headers must be a dictionary")),
+    };
+    let payload = if let Some(b) = body {
+        match b {
+            Value::Dict(_) | Value::List(_) => {
+                if !hs
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                {
+                    hs.push(("Content-Type".into(), "application/json".into()));
+                }
+                Some(serde_json::to_vec(&to_json(b)).map_err(|e| err(1, e.to_string()))?)
+            }
+            Value::Null => None,
+            _ => Some(show(b, false).into_bytes()),
+        }
+    } else {
+        None
+    };
+    let client = http_client().map_err(|e| err(1, e))?;
+    let (status, text, parsed, hdrs) =
+        network_request(&client, method, url, &hs, payload, timeout).map_err(|e| err(1, e))?;
+    Ok(http_response_value(status, text, parsed, hdrs))
+}
+fn bot_new(platform: &str, token: Option<&str>, intents: Option<u64>) -> KResult<Value> {
+    let names = if platform == "telegram" {
+        ["TELEGRAM_BOT_TOKEN", "TELEGRAM_TOKEN"]
+    } else {
+        ["DISCORD_TOKEN", "DISCORD_BOT_TOKEN"]
+    };
+    let token = token
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| env::var(names[0]).ok())
+        .or_else(|| env::var(names[1]).ok())
+        .ok_or_else(|| {
+            err(
+                1,
+                format!(
+                    "{}() needs a bot token - pass it in or set {}",
+                    platform, names[0]
+                ),
+            )
+        })?;
+    let (tx, rx) = mpsc::channel();
+    let api = if platform == "telegram" {
+        env::var("KOVA_TELEGRAM_API").unwrap_or_else(|_| "https://api.telegram.org".into())
+    } else {
+        env::var("KOVA_DISCORD_API").unwrap_or_else(|_| "https://discord.com/api/v10".into())
+    };
+    Ok(Value::Bot(BotHandle(Rc::new(RefCell::new(Bot {
+        platform: platform.into(),
+        token: token.trim().into(),
+        api: api.trim_end_matches('/').into(),
+        gateway: env::var("KOVA_DISCORD_GATEWAY")
+            .unwrap_or_else(|_| "wss://gateway.discord.gg".into())
+            .trim_end_matches('/')
+            .into(),
+        intents: intents.unwrap_or(1 | 512 | 4096 | 32768),
+        me: JsonValue::Object(Default::default()),
+        handlers: Vec::new(),
+        timers: Vec::new(),
+        tx,
+        rx,
+        stop: Arc::new(AtomicBool::new(false)),
+        started: false,
+    })))))
+}
+fn bot_api_json(
+    client: &reqwest::blocking::Client,
+    platform: &str,
+    token: &str,
+    api: &str,
+    method: &str,
+    path: &str,
+    body: Option<JsonValue>,
+    timeout: Duration,
+) -> Result<JsonValue, String> {
+    let url = if platform == "telegram" {
+        format!("{}/bot{}/{}", api, token, path)
+    } else {
+        format!("{}{}", api, path)
+    };
+    let mut headers = Vec::new();
+    if platform == "discord" {
+        headers.push(("Authorization".into(), format!("Bot {}", token)));
+        headers.push((
+            "User-Agent".into(),
+            format!("DiscordBot (https://github.com/kova-lang, {})", VERSION),
+        ));
+    }
+    let payload = body.map(|v| {
+        headers.push(("Content-Type".into(), "application/json".into()));
+        serde_json::to_vec(&v).unwrap_or_default()
+    });
+    let (status, text, data, _) =
+        network_request(client, method, &url, &headers, payload, timeout)?;
+    if platform == "telegram" {
+        if status == 429 {
+            let secs = data
+                .get("parameters")
+                .and_then(|x| x.get("retry_after"))
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(1)
+                .min(30);
+            thread::sleep(Duration::from_secs(secs));
+            return Err("__RATE_LIMIT__".into());
+        }
+        if data.get("ok").and_then(JsonValue::as_bool) == Some(true) {
+            return Ok(data.get("result").cloned().unwrap_or(JsonValue::Null));
+        }
+        return Err(format!(
+            "Telegram said: {}",
+            data.get("description")
+                .and_then(JsonValue::as_str)
+                .unwrap_or(&format!("HTTP {}", status))
+        ));
+    }
+    if status == 429 {
+        let secs = data
+            .get("retry_after")
+            .and_then(JsonValue::as_f64)
+            .unwrap_or(1.0)
+            .ceil()
+            .clamp(1.0, 30.0) as u64;
+        thread::sleep(Duration::from_secs(secs));
+        return Err("__RATE_LIMIT__".into());
+    }
+    if status == 401 {
+        return Err("Discord rejected the bot token - check DISCORD_TOKEN".into());
+    }
+    if status >= 400 {
+        return Err(format!(
+            "Discord error {}: {}",
+            status,
+            data.get("message")
+                .and_then(JsonValue::as_str)
+                .unwrap_or(&text.chars().take(100).collect::<String>())
+        ));
+    }
+    Ok(data)
+}
+fn bot_call_retry(
+    client: &reqwest::blocking::Client,
+    platform: &str,
+    token: &str,
+    api: &str,
+    method: &str,
+    path: &str,
+    body: Option<JsonValue>,
+    timeout: Duration,
+) -> Result<JsonValue, String> {
+    let mut last = String::new();
+    for _ in 0..3 {
+        match bot_api_json(
+            client,
+            platform,
+            token,
+            api,
+            method,
+            path,
+            body.clone(),
+            timeout,
+        ) {
+            Ok(v) => return Ok(v),
+            Err(e) if e == "__RATE_LIMIT__" => last = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(if last.is_empty() {
+        "rate limited".into()
+    } else if platform == "telegram" {
+        "Telegram is rate-limiting this bot - slow down".into()
+    } else {
+        "Discord is rate-limiting this bot - slow down".into()
+    })
+}
+fn register_bot_handler(bot: Value, event: &Value, fun: Value, line: usize) -> KResult<()> {
+    let Value::Bot(b) = bot else {
+        return Err(err(
+            line,
+            "expected a bot made with telegram() or discord()",
+        ));
+    };
+    let Value::Func(f) = fun else {
+        return Err(err(line, "expected a function"));
+    };
+    let raw = show(event, false).trim().to_lowercase();
+    let key = if (raw.starts_with('!') || raw.starts_with('/')) && raw.len() > 1 {
+        format!("command:{}", raw[1..].to_lowercase())
+    } else {
+        raw.clone()
+    };
+    if !["ready", "message", "command"].contains(&key.as_str()) && !key.starts_with("command:") {
+        return Err(err(line,format!("unknown event '{}' - use \"ready\", \"message\", \"command\" or a command like \"!ping\"",show(event,false))));
+    }
+    b.0.borrow_mut().handlers.push((key, f));
+    Ok(())
+}
+fn api_call(
+    bot: &BotHandle,
+    method: &str,
+    path: &str,
+    body: Option<JsonValue>,
+    line: usize,
+) -> KResult<JsonValue> {
+    let (p, t, a) = {
+        let b = bot.0.borrow();
+        (b.platform.clone(), b.token.clone(), b.api.clone())
+    };
+    let c = http_client().map_err(|e| err(line, e))?;
+    bot_call_retry(&c, &p, &t, &a, method, path, body, Duration::from_secs(35))
+        .map_err(|e| err(line, e))
+}
+fn value_field(v: &Value, k: &str) -> Option<Value> {
+    dict_get(v, &Value::Str(k.into()))
+}
+fn value_text_field(v: &Value, k: &str) -> String {
+    value_field(v, k)
+        .map(|x| show(&x, false))
+        .unwrap_or_default()
+}
+fn value_bool(v: &Value) -> bool {
+    truth(v)
+}
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+fn embed_object(emb: &Value, line: usize) -> KResult<JsonValue> {
+    if !matches!(emb, Value::Str(_) | Value::Dict(_)) {
+        return Err(err(
+            line,
+            "an embed must be a dictionary like {\"title\": \"Hi\", \"description\": \"text\"}",
+        ));
+    }
+    let title = value_field(emb, "title")
+        .filter(|v| !matches!(v, Value::Null))
+        .map(|v| show(&v, false));
+    let description = if let Value::Str(s) = emb {
+        s.clone()
+    } else {
+        value_field(emb, "description")
+            .filter(|v| !matches!(v, Value::Null))
+            .map(|v| show(&v, false))
+            .unwrap_or_default()
+    };
+    let url = value_field(emb, "url")
+        .filter(|v| !matches!(v, Value::Null))
+        .map(|v| show(&v, false));
+    let footer = value_field(emb, "footer")
+        .filter(|v| !matches!(v, Value::Null))
+        .map(|v| show(&v, false));
+    let image = value_field(emb, "image")
+        .filter(|v| !matches!(v, Value::Null))
+        .map(|v| show(&v, false));
+    let mut out = serde_json::Map::new();
+    if let Some(s) = title {
+        out.insert(
+            "title".into(),
+            json!(s.chars().take(256).collect::<String>()),
+        );
+    }
+    if !description.is_empty() {
+        out.insert(
+            "description".into(),
+            json!(description.chars().take(4096).collect::<String>()),
+        );
+    }
+    if let Some(s) = url {
+        out.insert("url".into(), json!(s));
+    }
+    if let Some(s) = footer {
+        out.insert(
+            "footer".into(),
+            json!({"text":s.chars().take(2048).collect::<String>()}),
+        );
+    }
+    if let Some(s) = image {
+        out.insert("image".into(), json!({"url":s}));
+    }
+    if let Some(c) = value_field(emb, "color") {
+        let val = match c {
+            Value::Str(s) => u64::from_str_radix(s.trim_start_matches('#'), 16).ok(),
+            Value::Num(n) if n.is_finite() && n >= 0.0 => Some(n as u64),
+            _ => None,
+        };
+        let Some(c) = val else {
+            return Err(err(line, "bad embed color"));
+        };
+        out.insert("color".into(), json!(c));
+    }
+    if let Some(Value::List(fields)) = value_field(emb, "fields") {
+        let mut fs = Vec::new();
+        for f in fields.borrow().iter().take(25) {
+            let (name, val, inline) = if matches!(f, Value::Dict(_)) {
+                (
+                    value_text_field(f, "name"),
+                    value_text_field(f, "value"),
+                    value_field(f, "inline")
+                        .map(|x| value_bool(&x))
+                        .unwrap_or(true),
+                )
+            } else if let Value::List(xs) = f {
+                let xs = xs.borrow();
+                (
+                    xs.get(0).map(|x| show(x, false)).unwrap_or_default(),
+                    xs.get(1).map(|x| show(x, false)).unwrap_or_default(),
+                    true,
+                )
+            } else {
+                continue;
+            };
+            fs.push(json!({"name":name.chars().take(256).collect::<String>(),"value":val.chars().take(1024).collect::<String>(),"inline":inline}));
+        }
+        if !fs.is_empty() {
+            out.insert("fields".into(), json!(fs));
+        }
+    }
+    Ok(JsonValue::Object(out))
+}
+fn bot_send(
+    bot: &BotHandle,
+    chat: &Value,
+    text: &str,
+    reply: Option<&Value>,
+    line: usize,
+) -> KResult<Value> {
+    let platform = bot.0.borrow().platform.clone();
+    let chat = show(chat, false);
+    let limit = if platform == "telegram" { 4096 } else { 2000 };
+    let chunks = split_message(text, limit);
+    let mut last = JsonValue::Null;
+    for (i, chunk) in chunks.iter().enumerate() {
+        let reply_id = if i == 0 {
+            reply.map(|x| show(x, false))
+        } else {
+            None
+        };
+        let result = if platform == "telegram" {
+            let mut p = json!({"chat_id":chat,"text":chunk});
+            if let Some(id) = reply_id {
+                p["reply_to_message_id"] = json!(id);
+                p["allow_sending_without_reply"] = json!(true);
+            }
+            api_call(bot, "POST", "sendMessage", Some(p), line)?
+        } else {
+            let mut p = json!({"content":chunk,"allowed_mentions":{"parse":["users","roles"]}});
+            if let Some(id) = reply_id {
+                p["message_reference"] = json!({"message_id":id,"fail_if_not_exists":false});
+            }
+            api_call(
+                bot,
+                "POST",
+                &format!("/channels/{}/messages", chat),
+                Some(p),
+                line,
+            )?
+        };
+        last = result
+            .get("message_id")
+            .or_else(|| result.get("id"))
+            .cloned()
+            .unwrap_or(JsonValue::Null);
+    }
+    Ok(from_identifier(last))
+}
+fn bot_send_embed(
+    bot: &BotHandle,
+    chat: &Value,
+    emb: &Value,
+    reply: Option<&Value>,
+    line: usize,
+) -> KResult<Value> {
+    let p = bot.0.borrow().platform.clone();
+    let chat = show(chat, false);
+    let obj = embed_object(emb, line)?;
+    let reply_id = reply.map(|x| show(x, false));
+    let result = if p == "discord" {
+        let mut body = json!({"embeds":[obj],"allowed_mentions":{"parse":["users","roles"]}});
+        if let Some(id) = reply_id {
+            body["message_reference"] = json!({"message_id":id,"fail_if_not_exists":false});
+        }
+        api_call(
+            bot,
+            "POST",
+            &format!("/channels/{}/messages", chat),
+            Some(body),
+            line,
+        )?
+    } else {
+        let mut lines = Vec::new();
+        if let Some(t) = obj.get("title").and_then(JsonValue::as_str) {
+            lines.push(format!("<b>{}</b>", escape_html(t)));
+        }
+        if let Some(t) = obj.get("description").and_then(JsonValue::as_str) {
+            lines.push(escape_html(t));
+        }
+        if let Some(fs) = obj.get("fields").and_then(JsonValue::as_array) {
+            for f in fs {
+                lines.push(format!(
+                    "<b>{}</b>: {}",
+                    escape_html(f["name"].as_str().unwrap_or("")),
+                    escape_html(f["value"].as_str().unwrap_or(""))
+                ));
+            }
+        }
+        if let Some(t) = obj.pointer("/footer/text").and_then(JsonValue::as_str) {
+            lines.push(format!("<i>{}</i>", escape_html(t)));
+        }
+        let content = if lines.is_empty() {
+            "(empty message)".into()
+        } else {
+            lines.join("\n")
+        };
+        let mut body = json!({"chat_id":chat,"parse_mode":"HTML"});
+        if let Some(id) = reply_id {
+            body["reply_to_message_id"] = json!(id);
+            body["allow_sending_without_reply"] = json!(true);
+        }
+        if let Some(image) = obj.pointer("/image/url").and_then(JsonValue::as_str) {
+            body["photo"] = json!(image);
+            body["caption"] = json!(content.chars().take(1024).collect::<String>());
+            api_call(bot, "POST", "sendPhoto", Some(body), line)?
+        } else {
+            body["text"] = json!(content.chars().take(4096).collect::<String>());
+            api_call(bot, "POST", "sendMessage", Some(body), line)?
+        }
+    };
+    Ok(from_identifier(
+        result
+            .get("message_id")
+            .or_else(|| result.get("id"))
+            .cloned()
+            .unwrap_or(JsonValue::Null),
+    ))
+}
+fn message_bot(m: &Value, line: usize) -> KResult<(BotHandle, Value, Value)> {
+    let Some(Value::Bot(bot)) = value_field(m, "bot") else {
+        return Err(err(
+            line,
+            "expected a message (the value your handler receives)",
+        ));
+    };
+    let chat = value_field(m, "chat")
+        .ok_or_else(|| err(line, "expected a message (the value your handler receives)"))?;
+    let id = value_field(m, "id")
+        .ok_or_else(|| err(line, "expected a message (the value your handler receives)"))?;
+    Ok((bot, chat, id))
+}
+fn bot_typing(bot: &BotHandle, chat: &Value, line: usize) -> KResult<Value> {
+    if bot.0.borrow().platform == "telegram" {
+        api_call(
+            bot,
+            "POST",
+            "sendChatAction",
+            Some(json!({"chat_id":to_json(chat),"action":"typing"})),
+            line,
+        )?;
+    } else {
+        api_call(
+            bot,
+            "POST",
+            &format!("/channels/{}/typing", show(chat, false)),
+            None,
+            line,
+        )?;
+    }
+    Ok(Value::Null)
+}
+fn bot_react(
+    bot: &BotHandle,
+    chat: &Value,
+    id: &Value,
+    emoji: &Value,
+    line: usize,
+) -> KResult<Value> {
+    if bot.0.borrow().platform == "telegram" {
+        api_call(
+            bot,
+            "POST",
+            "setMessageReaction",
+            Some(
+                json!({"chat_id":to_json(chat),"message_id":to_json(id),"reaction":[{"type":"emoji","emoji":show(emoji,false)}]}),
+            ),
+            line,
+        )?;
+    } else {
+        api_call(
+            bot,
+            "PUT",
+            &format!(
+                "/channels/{}/messages/{}/reactions/{}/@me",
+                show(chat, false),
+                show(id, false),
+                url_percent_encode(&show(emoji, false))
+            ),
+            None,
+            line,
+        )?;
+    }
+    Ok(Value::Null)
+}
+fn bot_delete(bot: &BotHandle, chat: &Value, id: &Value, line: usize) -> KResult<Value> {
+    if bot.0.borrow().platform == "telegram" {
+        api_call(
+            bot,
+            "POST",
+            "deleteMessage",
+            Some(json!({"chat_id":to_json(chat),"message_id":to_json(id)})),
+            line,
+        )?;
+    } else {
+        api_call(
+            bot,
+            "DELETE",
+            &format!(
+                "/channels/{}/messages/{}",
+                show(chat, false),
+                show(id, false)
+            ),
+            None,
+            line,
+        )?;
+    }
+    Ok(Value::Null)
+}
+fn url_percent_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            out.push(b as char)
+        } else {
+            out.push_str(&format!("%{:02X}", b))
+        }
+    }
+    out
+}
+fn start_bot(bot: &BotHandle, line: usize) -> KResult<()> {
+    let (platform, token, api, gateway, tx, stop, already) = {
+        let b = bot.0.borrow();
+        (
+            b.platform.clone(),
+            b.token.clone(),
+            b.api.clone(),
+            b.gateway.clone(),
+            b.tx.clone(),
+            b.stop.clone(),
+            b.started,
+        )
+    };
+    if already {
+        return Ok(());
+    }
+    let client = http_client().map_err(|e| err(line, e))?;
+    if platform == "telegram" {
+        let me = bot_call_retry(
+            &client,
+            &platform,
+            &token,
+            &api,
+            "POST",
+            "getMe",
+            Some(json!({})),
+            Duration::from_secs(35),
+        )
+        .map_err(|e| err(line, e))?;
+        bot.0.borrow_mut().me = json!({"id":me.get("id").cloned().unwrap_or(JsonValue::Null),"name":me.get("username").cloned().unwrap_or(json!(""))});
+        let _=tx.send(BotEvent{kind:"ready".into(),data:json!({"platform":"telegram","id":me.get("id").cloned().unwrap_or(JsonValue::Null),"name":me.get("username").cloned().unwrap_or(json!(""))})});
+        let (p, t, a) = (platform.clone(), token.clone(), api.clone());
+        thread::spawn(move || {
+            let Ok(c) = http_client() else {
+                let _ = tx.send(BotEvent {
+                    kind: "fatal".into(),
+                    data: json!("could not create HTTP client"),
+                });
+                return;
+            };
+            let mut offset: Option<i64> = None;
+            while !stop.load(Ordering::Relaxed) {
+                let mut params = json!({"timeout":25,"allowed_updates":["message"]});
+                if let Some(o) = offset {
+                    params["offset"] = json!(o)
+                }
+                match bot_call_retry(
+                    &c,
+                    &p,
+                    &t,
+                    &a,
+                    "POST",
+                    "getUpdates",
+                    Some(params),
+                    Duration::from_secs(40),
+                ) {
+                    Ok(updates) => {
+                        if let Some(xs) = updates.as_array() {
+                            for u in xs {
+                                if let Some(id) = u.get("update_id").and_then(JsonValue::as_i64) {
+                                    offset = Some(id + 1)
+                                }
+                                if let Some(m) = u.get("message") {
+                                    if m.get("text").and_then(JsonValue::as_str).is_some() {
+                                        let _ = tx.send(BotEvent {
+                                            kind: "message".into(),
+                                            data: m.clone(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if e.contains("Unauthorized") || e.contains("Conflict") {
+                            let why = if e.contains("Conflict") {
+                                "another copy of this bot is already running"
+                            } else {
+                                "the token was rejected"
+                            };
+                            let _ = tx.send(BotEvent {
+                                kind: "fatal".into(),
+                                data: json!(format!("Telegram stopped the bot: {}", why)),
+                            });
+                            return;
+                        }
+                        if !e.contains("__RATE_LIMIT__") {
+                            eprintln!("[telegram] connection problem: {} (retrying in 5s)", e)
+                        }
+                        for _ in 0..50 {
+                            if stop.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                }
+            }
+        });
+    } else {
+        let me = bot_call_retry(
+            &client,
+            &platform,
+            &token,
+            &api,
+            "GET",
+            "/users/@me",
+            None,
+            Duration::from_secs(30),
+        )
+        .map_err(|e| err(line, e))?;
+        bot.0.borrow_mut().me = json!({"id":me.get("id").cloned().unwrap_or(JsonValue::Null),"name":me.get("username").cloned().unwrap_or(json!(""))});
+        let stop = bot.0.borrow().stop.clone();
+        let intents = bot.0.borrow().intents;
+        thread::spawn(move || discord_gateway_worker(token, gateway, intents, tx, stop));
+    }
+    bot.0.borrow_mut().started = true;
+    Ok(())
+}
+fn discord_gateway_worker(
+    token: String,
+    gateway: String,
+    intents: u64,
+    tx: Sender<BotEvent>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut session: Option<String> = None;
+    let mut seq: Option<JsonValue> = None;
+    let mut resume: Option<String> = None;
+    let mut backoff = 1u64;
+    while !stop.load(Ordering::Relaxed) {
+        let base = resume.as_deref().unwrap_or(&gateway);
+        let url = format!("{}/?v=10&encoding=json", base.trim_end_matches('/'));
+        match tungstenite::connect(url.as_str()) {
+            Ok((mut ws, _)) => {
+                match ws.get_mut() {
+                    tungstenite::stream::MaybeTlsStream::Plain(s) => {
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(300)));
+                    }
+                    tungstenite::stream::MaybeTlsStream::Rustls(s) => {
+                        let _ = s
+                            .get_ref()
+                            .set_read_timeout(Some(Duration::from_millis(300)));
+                    }
+                    _ => {}
+                }
+                let hello = loop {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match ws.read() {
+                        Ok(tungstenite::Message::Text(s)) => {
+                            if let Ok(v) = serde_json::from_str::<JsonValue>(&s) {
+                                break Some(v);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(tungstenite::Error::Io(e))
+                            if e.kind() == io::ErrorKind::WouldBlock
+                                || e.kind() == io::ErrorKind::TimedOut => {}
+                        Err(e) => {
+                            eprintln!("[discord] gateway hello failed: {}", e);
+                            break None;
+                        }
+                    }
+                };
+                let Some(hello) = hello else {
+                    thread::sleep(Duration::from_secs(backoff));
+                    backoff = (backoff * 2).min(30);
+                    continue;
+                };
+                let interval = hello
+                    .pointer("/d/heartbeat_interval")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(41250)
+                    .max(1000);
+                let identify = if let Some(sid) = session.clone() {
+                    json!({"op":6,"d":{"token":token,"session_id":sid,"seq":seq}})
+                } else {
+                    json!({"op":2,"d":{"token":token,"intents":intents,"properties":{"os":std::env::consts::OS,"browser":"kova","device":"kova"}}})
+                };
+                if ws
+                    .send(tungstenite::Message::Text(identify.to_string().into()))
+                    .is_err()
+                {
+                    continue;
+                }
+                let mut next = Instant::now()
+                    + Duration::from_millis(
+                        (interval as f64 * rand::thread_rng().gen_range(0.0..1.0)) as u64,
+                    );
+                let mut ack = true;
+                let mut connected = true;
+                while connected && !stop.load(Ordering::Relaxed) {
+                    if Instant::now() >= next {
+                        if !ack {
+                            eprintln!("[discord] missed heartbeat acknowledgement; reconnecting");
+                            break;
+                        }
+                        if ws
+                            .send(tungstenite::Message::Text(
+                                json!({"op":1,"d":seq}).to_string().into(),
+                            ))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        ack = false;
+                        next = Instant::now() + Duration::from_millis(interval);
+                    }
+                    match ws.read() {
+                        Ok(tungstenite::Message::Text(s)) => {
+                            if let Ok(msg) = serde_json::from_str::<JsonValue>(&s) {
+                                if let Some(v) = msg.get("s") {
+                                    if !v.is_null() {
+                                        seq = Some(v.clone())
+                                    }
+                                }
+                                let op = msg.get("op").and_then(JsonValue::as_i64).unwrap_or(-1);
+                                match op {
+                                    0 => {
+                                        let event =
+                                            msg.get("t").and_then(JsonValue::as_str).unwrap_or("");
+                                        let d = msg.get("d").cloned().unwrap_or(JsonValue::Null);
+                                        if event == "READY" {
+                                            session = d
+                                                .get("session_id")
+                                                .and_then(JsonValue::as_str)
+                                                .map(str::to_owned);
+                                            resume = d
+                                                .get("resume_gateway_url")
+                                                .and_then(JsonValue::as_str)
+                                                .map(str::to_owned);
+                                            backoff = 1;
+                                            let u =
+                                                d.get("user").cloned().unwrap_or(JsonValue::Null);
+                                            let _=tx.send(BotEvent{kind:"ready".into(),data:json!({"platform":"discord","id":u.get("id").cloned().unwrap_or(JsonValue::Null),"name":u.get("username").cloned().unwrap_or(json!(""))})});
+                                        } else if event == "RESUMED" {
+                                            backoff = 1;
+                                            eprintln!("[discord] reconnected");
+                                        } else if event == "MESSAGE_CREATE" {
+                                            let _ = tx.send(BotEvent {
+                                                kind: "message".into(),
+                                                data: d,
+                                            });
+                                        }
+                                    }
+                                    1 => {
+                                        let _ = ws.send(tungstenite::Message::Text(
+                                            json!({"op":1,"d":seq}).to_string().into(),
+                                        ));
+                                    }
+                                    7 => {
+                                        connected = false;
+                                    }
+                                    9 => {
+                                        if !msg
+                                            .get("d")
+                                            .and_then(JsonValue::as_bool)
+                                            .unwrap_or(false)
+                                        {
+                                            session = None;
+                                            seq = None;
+                                            resume = None;
+                                        }
+                                        connected = false;
+                                    }
+                                    11 => ack = true,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Ok(tungstenite::Message::Ping(p)) => {
+                            let _ = ws.send(tungstenite::Message::Pong(p));
+                        }
+                        Ok(tungstenite::Message::Close(frame)) => {
+                            if let Some(frame) = frame {
+                                let code = u16::from(frame.code);
+                                let reason = match code {
+                                    4004 => Some("Discord rejected the bot token - check DISCORD_TOKEN"),
+                                    4010 => Some("Discord rejected the shard settings"),
+                                    4011 => Some("this bot is too big for one connection (sharding required)"),
+                                    4012 => Some("Discord rejected the API version"),
+                                    4013 => Some("Discord rejected the intents value"),
+                                    4014 => Some("Discord refused the intents. Enable MESSAGE CONTENT INTENT in the Discord Developer Portal."),
+                                    _ => None,
+                                };
+                                if let Some(reason) = reason {
+                                    let _ = tx.send(BotEvent {
+                                        kind: "fatal".into(),
+                                        data: json!(reason),
+                                    });
+                                } else if code != 1000 {
+                                    eprintln!(
+                                        "[discord] gateway closed ({}): {}",
+                                        code, frame.reason
+                                    );
+                                }
+                            }
+                            connected = false;
+                        }
+                        Err(tungstenite::Error::Io(e))
+                            if e.kind() == io::ErrorKind::WouldBlock
+                                || e.kind() == io::ErrorKind::TimedOut => {}
+                        Err(e) => {
+                            eprintln!("[discord] gateway connection problem: {}", e);
+                            connected = false;
+                        }
+                        _ => {}
+                    }
+                }
+                let _ = ws.close(None);
+            }
+            Err(e) => eprintln!("[discord] gateway connect failed: {}", e),
+        }
+        for _ in 0..backoff * 10 {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        backoff = (backoff * 2).min(30);
+    }
+}
+fn split_message(text: &str, limit: usize) -> Vec<String> {
+    let mut s = text.to_owned();
+    if s.trim().is_empty() {
+        return vec!["(empty message)".into()];
+    }
+    let mut out = Vec::new();
+    while s.chars().count() > limit {
+        let cut = s
+            .char_indices()
+            .take(limit)
+            .last()
+            .map(|(i, c)| i + c.len_utf8())
+            .unwrap_or(s.len());
+        let mut pos = s[..cut].rfind('\n').unwrap_or(0);
+        if pos < cut / 2 {
+            pos = s[..cut].rfind(' ').unwrap_or(0)
+        }
+        if pos < cut / 2 {
+            pos = cut
+        }
+        out.push(s[..pos].to_owned());
+        s = s[pos..].trim_start_matches(['\n', ' ']).to_owned();
+    }
+    out.push(s);
+    out
+}
+fn command_parts(text: &str) -> (JsonValue, Vec<String>, String) {
+    let t = text.trim();
+    let Some(rest) = t.strip_prefix('!').or_else(|| t.strip_prefix('/')) else {
+        return (JsonValue::Null, Vec::new(), String::new());
+    };
+    let split = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let name = rest[..split].split('@').next().unwrap_or("");
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return (JsonValue::Null, Vec::new(), String::new());
+    }
+    let arg_text = rest[split..].trim();
+    (
+        json!(name.to_lowercase()),
+        arg_text.split_whitespace().map(str::to_owned).collect(),
+        arg_text.into(),
+    )
 }
 fn lex(src: &str) -> KResult<Vec<Token>> {
     let mut out = Vec::new();
@@ -449,7 +1486,7 @@ impl Parser {
             if [
                 "let", "const", "print", "input", "if", "then", "elif", "else", "end", "while",
                 "do", "for", "in", "repeat", "break", "continue", "func", "fn", "return", "try",
-                "catch", "throw", "import", "and", "or", "not",
+                "catch", "throw", "import", "and", "or", "not", "on", "every", "as",
             ]
             .contains(&n.as_str())
                 || ["true", "false", "null"].contains(&n.as_str())
@@ -558,6 +1595,30 @@ impl Parser {
             };
             self.end_line()?;
             return Ok(Stmt::Return(e));
+        }
+        if id_is(self.cur(), "on") {
+            self.bump();
+            let bot = self.expr(0)?;
+            let event = self.expr(0)?;
+            self.eat_id("as")?;
+            let param = self.name()?;
+            self.end_line()?;
+            self.skip_nl();
+            let body = self.parse_block(&["end"])?;
+            self.eat_id("end")?;
+            self.end_line()?;
+            return Ok(Stmt::On(bot, event, param, body));
+        }
+        if id_is(self.cur(), "every") {
+            self.bump();
+            let bot = self.expr(0)?;
+            let seconds = self.expr(0)?;
+            self.end_line()?;
+            self.skip_nl();
+            let body = self.parse_block(&["end"])?;
+            self.eat_id("end")?;
+            self.end_line()?;
+            return Ok(Stmt::Every(bot, seconds, body));
         }
         if id_is(self.cur(), "throw") {
             self.bump();
@@ -1148,6 +2209,46 @@ impl Interpreter {
             Stmt::Break => return Err(Flow::Break),
             Stmt::Continue => return Err(Flow::Continue),
             Stmt::Func(n, p, b) => self.put_func(n, p.clone(), b.clone()),
+            Stmt::On(bot_expr, event_expr, param, body) => {
+                let bot = self.eval(bot_expr, e)?;
+                let event = self.eval(event_expr, e)?;
+                let f = Value::Func(Rc::new(Function {
+                    name: "on".into(),
+                    params: vec![param.clone()],
+                    body: FunctionBody::Statements(body.clone()),
+                    env: e.clone(),
+                }));
+                register_bot_handler(bot, &event, f, self.cur_line).map_err(Flow::Error)?;
+            }
+            Stmt::Every(bot_expr, seconds_expr, body) => {
+                let bot = self.eval(bot_expr, e)?;
+                let seconds_value = self.eval(seconds_expr, e)?;
+                let seconds = self
+                    .num(&seconds_value, self.cur_line)
+                    .map_err(Flow::Error)?;
+                if seconds < 0.5 {
+                    return Err(Flow::Error(err(
+                        self.cur_line,
+                        "every needs a number of seconds (0.5 or more)",
+                    )));
+                }
+                let Value::Bot(handle) = bot else {
+                    return Err(Flow::Error(err(
+                        self.cur_line,
+                        "expected a bot made with telegram() or discord()",
+                    )));
+                };
+                handle.0.borrow_mut().timers.push(BotTimer {
+                    interval: Duration::from_secs_f64(seconds),
+                    next: Instant::now() + Duration::from_secs_f64(seconds),
+                    function: Rc::new(Function {
+                        name: "every".into(),
+                        params: Vec::new(),
+                        body: FunctionBody::Statements(body.clone()),
+                        env: e.clone(),
+                    }),
+                });
+            }
             Stmt::Return(x) => {
                 return Err(Flow::Return(if let Some(x) = x {
                     self.eval(x, e)?
@@ -1181,6 +2282,272 @@ impl Interpreter {
             Stmt::At(_, _) => unreachable!("statement wrapper is handled before dispatch"),
         }
         Ok(())
+    }
+    fn fire_bot_handler(&mut self, f: Rc<Function>, args: Vec<Value>) {
+        self.steps = 0;
+        if let Err(e) = self.call_value(Value::Func(f), args, self.cur_line) {
+            eprintln!(
+                "[bot] a handler had an error (the bot keeps running):\n{}",
+                report(&e, &self.source)
+            );
+        }
+    }
+    fn dispatch_bot_event(&mut self, bot: BotHandle, event: BotEvent) -> Option<String> {
+        if event.kind == "fatal" {
+            bot.0.borrow().stop.store(true, Ordering::Relaxed);
+            return Some(
+                event
+                    .data
+                    .as_str()
+                    .unwrap_or("bot worker stopped")
+                    .to_owned(),
+            );
+        }
+        if event.kind == "ready" {
+            bot.0.borrow_mut().me = json!({"id":event.data.get("id").cloned().unwrap_or(JsonValue::Null),"name":event.data.get("name").cloned().unwrap_or(json!(""))});
+            let ready = Value::Dict(Rc::new(RefCell::new(Vec::new())));
+            for k in ["platform", "id", "name"] {
+                dict_put(
+                    &ready,
+                    Value::Str(k.into()),
+                    if k == "id" {
+                        from_identifier(event.data.get(k).cloned().unwrap_or(JsonValue::Null))
+                    } else {
+                        from_json(event.data.get(k).cloned().unwrap_or(JsonValue::Null))
+                    },
+                );
+            }
+            dict_put(&ready, Value::Str("bot".into()), Value::Bot(bot.clone()));
+            let handlers = bot
+                .0
+                .borrow()
+                .handlers
+                .iter()
+                .filter(|(k, _)| k == "ready")
+                .map(|(_, f)| f.clone())
+                .collect::<Vec<_>>();
+            for f in handlers {
+                self.fire_bot_handler(f, vec![ready.clone()]);
+            }
+            return None;
+        }
+        if event.kind != "message" {
+            return None;
+        }
+        let platform = bot.0.borrow().platform.clone();
+        let m = &event.data;
+        let (text, id, chat, guild, author, username, author_id, is_bot, is_dm, mention, mentioned) =
+            if platform == "telegram" {
+                let from = m.get("from").cloned().unwrap_or(JsonValue::Null);
+                let c = m.get("chat").cloned().unwrap_or(JsonValue::Null);
+                let username = from
+                    .get("username")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned);
+                let author = from
+                    .get("first_name")
+                    .and_then(JsonValue::as_str)
+                    .or_else(|| username.as_deref())
+                    .unwrap_or("?")
+                    .to_owned();
+                let id = from.get("id").cloned().unwrap_or(JsonValue::Null);
+                let botname = bot
+                    .0
+                    .borrow()
+                    .me
+                    .get("name")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_lowercase();
+                let text = m
+                    .get("text")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                (
+                    text.clone(),
+                    m.get("message_id").cloned().unwrap_or(JsonValue::Null),
+                    c.get("id").cloned().unwrap_or(JsonValue::Null),
+                    JsonValue::Null,
+                    author.clone(),
+                    username
+                        .clone()
+                        .map(JsonValue::String)
+                        .unwrap_or(JsonValue::Null),
+                    id,
+                    from.get("is_bot")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false),
+                    c.get("type").and_then(JsonValue::as_str) == Some("private"),
+                    username
+                        .map(|x| json!(format!("@{}", x)))
+                        .unwrap_or(json!(author)),
+                    !botname.is_empty() && text.to_lowercase().contains(&format!("@{}", botname)),
+                )
+            } else {
+                let a = m.get("author").cloned().unwrap_or(JsonValue::Null);
+                let username = a
+                    .get("username")
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_owned);
+                let author = a
+                    .get("global_name")
+                    .and_then(JsonValue::as_str)
+                    .or_else(|| username.as_deref())
+                    .unwrap_or("?")
+                    .to_owned();
+                let author_id = a.get("id").cloned().unwrap_or(JsonValue::Null);
+                let mention = if author_id.is_null() {
+                    JsonValue::Null
+                } else {
+                    json!(format!("<@{}>", identifier_string(&author_id)))
+                };
+                let self_id = bot
+                    .0
+                    .borrow()
+                    .me
+                    .get("id")
+                    .map(identifier_string)
+                    .unwrap_or_default();
+                let mentioned = m
+                    .get("mentions")
+                    .and_then(JsonValue::as_array)
+                    .map(|xs| {
+                        xs.iter().any(|x| {
+                            x.get("id").map(identifier_string).as_deref() == Some(self_id.as_str())
+                        })
+                    })
+                    .unwrap_or(false);
+                let text = m
+                    .get("content")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                (
+                    text.clone(),
+                    m.get("id").cloned().unwrap_or(JsonValue::Null),
+                    m.get("channel_id").cloned().unwrap_or(JsonValue::Null),
+                    m.get("guild_id").cloned().unwrap_or(JsonValue::Null),
+                    author,
+                    username.map(JsonValue::String).unwrap_or(JsonValue::Null),
+                    author_id,
+                    a.get("bot").and_then(JsonValue::as_bool).unwrap_or(false),
+                    m.get("guild_id").is_none(),
+                    mention,
+                    mentioned,
+                )
+            };
+        if is_bot {
+            return None;
+        }
+        let (command, args, arg_text) = command_parts(&text);
+        let msg = Value::Dict(Rc::new(RefCell::new(Vec::new())));
+        let fields = vec![
+            ("text", json!(text)),
+            ("command", command),
+            ("args", json!(args)),
+            ("arg_text", json!(arg_text)),
+            ("platform", json!(platform)),
+            ("id", id),
+            ("chat", chat),
+            ("guild", guild),
+            ("author", json!(author)),
+            ("username", username),
+            ("author_id", author_id),
+            ("mention", mention),
+            ("is_bot", json!(is_bot)),
+            ("is_dm", json!(is_dm)),
+            ("mentioned", json!(mentioned)),
+        ];
+        for (k, v) in fields {
+            if k == "guild" && v.is_null() {
+                continue;
+            }
+            let value = if ["id", "chat", "guild", "author_id"].contains(&k) {
+                from_identifier(v)
+            } else {
+                from_json(v)
+            };
+            dict_put(&msg, Value::Str(k.into()), value);
+        }
+        dict_put(&msg, Value::Str("bot".into()), Value::Bot(bot.clone()));
+        let cmd = dict_get(&msg, &Value::Str("command".into()))
+            .filter(|x| !matches!(x, Value::Null))
+            .map(|x| show(&x, false));
+        let handlers = {
+            let b = bot.0.borrow();
+            let mut out = b
+                .handlers
+                .iter()
+                .filter(|(k, _)| k == "message")
+                .map(|(_, f)| f.clone())
+                .collect::<Vec<_>>();
+            if let Some(c) = cmd {
+                out.extend(
+                    b.handlers
+                        .iter()
+                        .filter(|(k, _)| k == "command" || k == &format!("command:{}", c))
+                        .map(|(_, f)| f.clone()),
+                );
+            }
+            out
+        };
+        for f in handlers {
+            self.fire_bot_handler(f, vec![msg.clone()]);
+        }
+        None
+    }
+    fn run_bot(&mut self, bot: BotHandle, line: usize) -> KResult<Value> {
+        {
+            let mut b = bot.0.borrow_mut();
+            if b.started {
+                b.stop.store(true, Ordering::Relaxed);
+                let (tx, rx) = mpsc::channel();
+                b.tx = tx;
+                b.rx = rx;
+                b.stop = Arc::new(AtomicBool::new(false));
+                b.started = false;
+            } else {
+                b.stop.store(false, Ordering::Relaxed);
+            }
+        }
+        start_bot(&bot, line)?;
+        println!(
+            "[{}] running - press Ctrl+C to stop",
+            bot.0.borrow().platform
+        );
+        while !bot.0.borrow().stop.load(Ordering::Relaxed) {
+            let due = {
+                let mut b = bot.0.borrow_mut();
+                let now = Instant::now();
+                let mut due = Vec::new();
+                for t in &mut b.timers {
+                    if now >= t.next {
+                        t.next = now + t.interval;
+                        due.push(t.function.clone())
+                    }
+                }
+                due
+            };
+            for f in due {
+                self.fire_bot_handler(f, Vec::new());
+            }
+            let event = {
+                let b = bot.0.borrow();
+                b.rx.recv_timeout(Duration::from_millis(100))
+            };
+            match event {
+                Ok(ev) => {
+                    if let Some(message) = self.dispatch_bot_event(bot.clone(), ev) {
+                        return Err(err(line, message));
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        println!("[{}] stopped", bot.0.borrow().platform);
+        Ok(Value::Null)
     }
     fn eval(&mut self, x: &Expr, e: &Env) -> KResult<Value> {
         match x {
@@ -1485,6 +2852,186 @@ impl Interpreter {
             }
         };
         match n {
+            "http_get" => {
+                need(1, 2)?;
+                http_value("GET", &text(0), a.get(1), None, Duration::from_secs(30))
+                    .map_err(|e| err(line, e.msg))
+            }
+            "http_post" => {
+                need(1, 3)?;
+                http_value(
+                    "POST",
+                    &text(0),
+                    a.get(2),
+                    a.get(1),
+                    Duration::from_secs(30),
+                )
+                .map_err(|e| err(line, e.msg))
+            }
+            "http" => {
+                need(2, 4)?;
+                http_value(
+                    &text(0),
+                    &text(1),
+                    a.get(3),
+                    a.get(2),
+                    Duration::from_secs(30),
+                )
+                .map_err(|e| err(line, e.msg))
+            }
+            "discord_webhook" => {
+                need(2, 2)?;
+                let body = Value::Dict(Rc::new(RefCell::new(vec![(
+                    Value::Str("content".into()),
+                    Value::Str(text(1)),
+                )])));
+                let response =
+                    http_value("POST", &text(0), None, Some(&body), Duration::from_secs(30))
+                        .map_err(|e| err(line, e.msg))?;
+                Ok(value_field(&response, "status").unwrap_or(Value::Null))
+            }
+            "telegram" => {
+                need(0, 1)?;
+                let token = a
+                    .first()
+                    .filter(|x| !matches!(x, Value::Null))
+                    .map(|x| show(x, false));
+                bot_new("telegram", token.as_deref(), None).map_err(|e| err(line, e.msg))
+            }
+            "discord" => {
+                need(0, 2)?;
+                let token = a
+                    .first()
+                    .filter(|x| !matches!(x, Value::Null))
+                    .map(|x| show(x, false));
+                let intents = if a.len() > 1 {
+                    Some(self.num(&a[1], line)? as u64)
+                } else {
+                    None
+                };
+                bot_new("discord", token.as_deref(), intents).map_err(|e| err(line, e.msg))
+            }
+            "bot_on" => {
+                need(3, 3)?;
+                register_bot_handler(a[0].clone(), &a[1], a[2].clone(), line)
+                    .map_err(|e| err(line, e.msg))?;
+                Ok(Value::Null)
+            }
+            "bot_every" => {
+                need(3, 3)?;
+                let Value::Bot(b) = &a[0] else {
+                    return Err(err(
+                        line,
+                        "expected a bot made with telegram() or discord()",
+                    ));
+                };
+                let seconds = self.num(&a[1], line)?;
+                if seconds < 0.5 {
+                    return Err(err(line, "every needs a number of seconds (0.5 or more)"));
+                }
+                let Value::Func(f) = &a[2] else {
+                    return Err(err(line, "expected a function"));
+                };
+                b.0.borrow_mut().timers.push(BotTimer {
+                    interval: Duration::from_secs_f64(seconds),
+                    next: Instant::now() + Duration::from_secs_f64(seconds),
+                    function: f.clone(),
+                });
+                Ok(Value::Null)
+            }
+            "bot_run" => {
+                need(1, 1)?;
+                let Value::Bot(b) = a[0].clone() else {
+                    return Err(err(
+                        line,
+                        "expected a bot made with telegram() or discord()",
+                    ));
+                };
+                self.run_bot(b, line)
+            }
+            "bot_stop" => {
+                need(1, 1)?;
+                let Value::Bot(b) = &a[0] else {
+                    return Err(err(
+                        line,
+                        "expected a bot made with telegram() or discord()",
+                    ));
+                };
+                b.0.borrow().stop.store(true, Ordering::Relaxed);
+                Ok(Value::Null)
+            }
+            "bot_info" => {
+                need(1, 1)?;
+                let Value::Bot(b) = &a[0] else {
+                    return Err(err(
+                        line,
+                        "expected a bot made with telegram() or discord()",
+                    ));
+                };
+                let b = b.0.borrow();
+                let out = Value::Dict(Rc::new(RefCell::new(Vec::new())));
+                dict_put(
+                    &out,
+                    Value::Str("platform".into()),
+                    Value::Str(b.platform.clone()),
+                );
+                if let Some(obj) = b.me.as_object() {
+                    for (k, v) in obj {
+                        let value = if k == "id" {
+                            from_identifier(v.clone())
+                        } else {
+                            from_json(v.clone())
+                        };
+                        dict_put(&out, Value::Str(k.clone()), value);
+                    }
+                }
+                Ok(out)
+            }
+            "send" => {
+                need(3, 3)?;
+                let Value::Bot(b) = &a[0] else {
+                    return Err(err(
+                        line,
+                        "expected a bot made with telegram() or discord()",
+                    ));
+                };
+                bot_send(b, &a[1], &text(2), None, line)
+            }
+            "send_embed" => {
+                need(3, 3)?;
+                let Value::Bot(b) = &a[0] else {
+                    return Err(err(
+                        line,
+                        "expected a bot made with telegram() or discord()",
+                    ));
+                };
+                bot_send_embed(b, &a[1], &a[2], None, line)
+            }
+            "reply" => {
+                need(2, 2)?;
+                let (b, chat, id) = message_bot(&a[0], line)?;
+                bot_send(&b, &chat, &text(1), Some(&id), line)
+            }
+            "reply_embed" => {
+                need(2, 2)?;
+                let (b, chat, id) = message_bot(&a[0], line)?;
+                bot_send_embed(&b, &chat, &a[1], Some(&id), line)
+            }
+            "typing" => {
+                need(1, 1)?;
+                let (b, chat, _) = message_bot(&a[0], line)?;
+                bot_typing(&b, &chat, line)
+            }
+            "react" => {
+                need(2, 2)?;
+                let (b, chat, id) = message_bot(&a[0], line)?;
+                bot_react(&b, &chat, &id, &a[1], line)
+            }
+            "delete_message" => {
+                need(1, 1)?;
+                let (b, chat, id) = message_bot(&a[0], line)?;
+                bot_delete(&b, &chat, &id, line)
+            }
             "about" => {
                 need(0, 0)?;
                 Ok(Value::Str(WATERMARK.into()))
@@ -1520,6 +3067,7 @@ impl Interpreter {
                         Value::List(_) => "list",
                         Value::Dict(_) => "dict",
                         Value::Func(_) => "function",
+                        Value::Bot(_) => "bot",
                     }
                     .into(),
                 ))
@@ -2085,6 +3633,7 @@ fn to_json(v: &Value) -> JsonValue {
             JsonValue::Object(m)
         }
         Value::Func(_) => json!("<function>"),
+        Value::Bot(_) => json!("<bot>"),
     }
 }
 fn from_json(v: JsonValue) -> Value {
@@ -2104,6 +3653,25 @@ fn from_json(v: JsonValue) -> Value {
     }
 }
 
+fn identifier_string(v: &JsonValue) -> String {
+    v.as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| v.to_string())
+}
+fn from_identifier(v: JsonValue) -> Value {
+    if let JsonValue::Number(n) = &v {
+        if n.as_u64()
+            .map(|x| x > 9_007_199_254_740_991)
+            .unwrap_or(false)
+            || n.as_i64()
+                .map(|x| x < -9_007_199_254_740_991)
+                .unwrap_or(false)
+        {
+            return Value::Str(n.to_string());
+        }
+    }
+    from_json(v)
+}
 fn banner() -> String {
     format!("Kova {}  |  {}", VERSION, WATERMARK)
 }
@@ -2285,4 +3853,69 @@ fn main() {
     let base = full.parent().unwrap_or(Path::new(".")).to_path_buf();
     let ok = run_source(&src, check, base, Some(full));
     std::process::exit(if ok { 0 } else { 1 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_parser_handles_mentions_and_arguments() {
+        assert_eq!(
+            command_parts("/Ping@mybot hello world"),
+            (
+                json!("ping"),
+                vec!["hello".to_owned(), "world".to_owned()],
+                "hello world".to_owned()
+            )
+        );
+        assert_eq!(
+            command_parts("!status"),
+            (json!("status"), Vec::<String>::new(), String::new())
+        );
+        assert_eq!(
+            command_parts("hello"),
+            (JsonValue::Null, Vec::<String>::new(), String::new())
+        );
+    }
+
+    #[test]
+    fn message_chunks_obey_platform_limit() {
+        let chunks = split_message(&format!("{} tail", "x".repeat(12)), 8);
+        assert!(chunks.iter().all(|c| c.chars().count() <= 8));
+        assert_eq!(
+            chunks.concat().replace(' ', ""),
+            format!("{}tail", "x".repeat(12))
+        );
+        assert_eq!(split_message("  ", 8), vec!["(empty message)"]);
+    }
+
+    #[test]
+    fn large_discord_identifiers_remain_exact() {
+        let id: JsonValue = serde_json::from_str("12345678901234567").unwrap();
+        assert_eq!(show(&from_identifier(id), false), "12345678901234567");
+        assert!(matches!(from_identifier(json!(42)), Value::Num(42.0)));
+    }
+
+    #[test]
+    fn http_error_status_is_returned_not_raised() {
+        let response =
+            http_response_value(404, "missing".into(), json!({"error":"missing"}), vec![]);
+        assert!(matches!(
+            value_field(&response, "status"),
+            Some(Value::Num(404.0))
+        ));
+        assert!(matches!(
+            value_field(&response, "ok"),
+            Some(Value::Bool(false))
+        ));
+    }
+
+    #[test]
+    fn bot_block_syntax_parses() {
+        let source = "let b = telegram(\"token\")\non b \"ready\" as info\n  print info.name\nend\nevery b 1\n  print \"tick\"\nend\n";
+        let tokens = lex(source).unwrap();
+        let mut parser = Parser::new(tokens);
+        assert!(parser.parse().is_ok());
+    }
 }
