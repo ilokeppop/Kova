@@ -1,0 +1,13 @@
+# modules.kova - shows import, dictionaries and error handling
+# Made By Nibir Baruah
+import "mathlib.kova"
+
+let scores = {"ana": [90, 85], "ben": [70, 100, 75], "cy": []}
+for who in keys(scores) do
+  try
+    print who, "average:", round(average(scores[who]), 1)
+  catch err
+    print who, "->", err
+  end
+end
+print "7 squared is", square(7)

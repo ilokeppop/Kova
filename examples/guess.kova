@@ -1,0 +1,21 @@
+# guess.kova - number guessing game
+# Made By Nibir Baruah
+let secret = random(1, 20)
+let tries = 0
+print "I'm thinking of a number from 1 to 20."
+while true do
+  input guess "Your guess: "
+  tries += 1
+  if type(guess) != "number" then
+    print "Please type a number."
+    continue
+  end
+  if guess < secret then
+    print "Higher!"
+  elif guess > secret then
+    print "Lower!"
+  else
+    print "You got it in", tries, "tries!"
+    break
+  end
+end

@@ -1,0 +1,21 @@
+# features.kova - a tour of what's new in 1.2
+# Made By Nibir Baruah
+const TAX = 0.2
+let items = [{"name": "pen", "price": 2}, {"name": "book", "price": 12}, {"name": "bag", "price": 30}]
+
+let names = map(fn(i) -> upper(i.name), items)
+let pricey = filter(fn(i) -> i.price > 10, items)
+let total = reduce(fn(sum, i) -> sum + i.price, items, 0)
+
+print "Items:", join(names, ", ")
+print f"{len(pricey)} items cost more than 10"
+print f"Total with tax: {round(total * (1 + TAX), 2)}"
+
+for entry in enumerate(names) do
+  print f"{entry[0] + 1}. {entry[1]}"
+end
+
+repeat 3 do
+  print "Kova!"
+end
+print f"2 ^ 8 = {2 ^ 8}, 17 // 5 = {17 // 5}, circle area = {round(PI * 3 ^ 2, 1)}"

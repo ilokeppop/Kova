@@ -1,0 +1,6 @@
+# files.kova - write, read and append a text file
+# Made By Nibir Baruah
+write_file("notes.txt", "line one\n")
+append_file("notes.txt", "line two\n")
+let lines = split(trim(read_file("notes.txt")), "\n")
+print "The file has", len(lines), "lines:", lines

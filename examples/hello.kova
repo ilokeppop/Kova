@@ -1,0 +1,4 @@
+# hello.kova - your first Kova program
+# Made By Nibir Baruah
+let name = "friend"
+print "Hello,", name + "!"

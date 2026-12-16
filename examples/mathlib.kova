@@ -1,0 +1,10 @@
+# mathlib.kova - a tiny module, loaded with: import "mathlib.kova"
+# Made By Nibir Baruah
+func square(n)
+  return n * n
+end
+
+func average(list)
+  if len(list) == 0 then throw "can't average an empty list" end
+  return sum(list) / len(list)
+end
