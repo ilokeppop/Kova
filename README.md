@@ -1,8 +1,17 @@
-# Kova
+<p align="center">
+  <a href="https://kovacode.vercel.app"><img src="assets/kova-mark.svg" width="88" alt="Kova logo"></a>
+</p>
 
-**Made By Nibir Baruah**
+<h1 align="center">Kova</h1>
 
-GitHub: <https://github.com/ilokeppop/Kova>
+<p align="center"><strong>Made By Nibir Baruah</strong></p>
+
+<p align="center">
+  <a href="https://kovacode.vercel.app"><img src="https://img.shields.io/badge/Website-kovacode.vercel.app-b7f36b?style=for-the-badge&logo=vercel&logoColor=090c09" alt="Kova website: kovacode.vercel.app"></a>
+  <a href="https://github.com/ilokeppop/Kova"><img src="https://img.shields.io/badge/Source-GitHub-24292f?style=for-the-badge&logo=github" alt="Kova source on GitHub"></a>
+</p>
+
+> **Official website:** [kovacode.vercel.app](https://kovacode.vercel.app)
 
 Kova is a small programming language with a native Rust interpreter. The original Python interpreter has been replaced by a compiled Rust executable; build once in release mode and run `.kova` programs directly.
 
@@ -187,4 +196,4 @@ Run one with `kova examples/hello.kova` or `cargo run --release -- examples/hell
 
 ## Watermark and project information
 
-The author watermark is intentionally retained as **Made By Nibir Baruah**. It appears in the command banner, `--version`, `--about`, and `about()`; the current Rust version is `2.0.1`.
+The author watermark is intentionally retained as **Made By Nibir Baruah**. It appears in the command banner, `--version`, `--about`, and `about()`; the current Rust version is `2.0.1`. The Kova website is [kovacode.vercel.app](https://kovacode.vercel.app).
