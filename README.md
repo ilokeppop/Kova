@@ -160,11 +160,13 @@ let created = http_post("https://api.example.com/items", {"name": "Kova"})
 
 ## Build websites with Kova
 
-Kova can serve small websites and JSON APIs directly. Create an app with `web_app()`, register GET/POST/PUT/PATCH/DELETE handlers using `web_get`, `web_post`, `web_put`, `web_patch`, `web_delete`, or the generic `web_route(app, method, path, handler)`, then start it with `web_listen(app, port)` or `web_listen(app, host, port)`. Route callbacks take one request dictionary and may return HTML/text, a JSON-compatible value, or a response made with a helper.
+Kova can serve small websites and JSON APIs directly. Create an app with `web_app()`, register GET/POST/PUT/PATCH/DELETE/OPTIONS handlers using `web_get`, `web_post`, `web_put`, `web_patch`, `web_delete`, `web_options`, or the generic `web_route(app, method, path, handler)`, then start it with `web_listen(app, port)` or `web_listen(app, host, port)`. Route callbacks take one request dictionary and may return HTML/text, a JSON-compatible value, or a response made with a helper.
 
 Request dictionaries contain `method`, `path`, `query`, `params`, `headers`, `body`, `json`, and `form`. Paths support named segments such as `/users/:id`; query strings and URL-encoded forms are decoded. Use `web_html(body, status?)`, `web_text(body, status?)`, `web_json(value, status?)`, `web_response(body, status?, content_type?, headers?)`, and `web_redirect(url, status?)` to control responses. A plain returned string is HTML; a returned list or dictionary is JSON. `html_escape(value)` escapes text before interpolating user input into HTML.
 
 Mount a directory with `web_static(app, "/assets", "public")`. Kova checks canonical paths to block traversal outside the configured folder and serves common web MIME types. The current server is synchronous, handles one request at a time, accepts request bodies up to 1 MiB and static/response bodies up to 10 MiB, and serves HTTP only. For public deployment, put it behind a TLS-terminating reverse proxy; use a managed web host or reverse proxy for HTTPS, concurrent workloads, and production hardening. `web_stop(app)` can stop the listener from a route handler.
+
+For a cross-origin browser API, register `web_options` to answer preflight requests and return the appropriate `Access-Control-Allow-*` headers with `web_response`. Also include `Access-Control-Allow-Origin` on the actual API response. Match allowed origins to your frontend; avoid reflecting arbitrary `Origin` values.
 
 ```text
 let app = web_app()
@@ -229,4 +231,4 @@ Run one with `kova examples/hello.kova` or `cargo run --release -- examples/hell
 
 ## Watermark and project information
 
-The author watermark is intentionally retained as **Made By Nibir Baruah**. It appears in the command banner, `--version`, `--about`, and `about()`; the current Rust version is `2.1.0`. The Kova website is [kovacode.vercel.app](https://kovacode.vercel.app).
+The author watermark is intentionally retained as **Made By Nibir Baruah**. It appears in the command banner, `--version`, `--about`, and `about()`; the current Rust version is `2.2.0`. The Kova website is [kovacode.vercel.app](https://kovacode.vercel.app).

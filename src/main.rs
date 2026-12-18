@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod web;
 use web::WebHandle;
 
-const VERSION: &str = "2.1.0";
+const VERSION: &str = "2.2.0";
 const AUTHOR: &str = "Nibir Baruah";
 const WATERMARK: &str = "Made By Nibir Baruah";
 const MAX_STEPS: usize = 2_000_000;
@@ -2866,14 +2866,15 @@ impl Interpreter {
                 need(4, 4)?;
                 web::register_route(&a[0], &a[1], &a[2], &a[3], line)
             }
-            "web_get" | "web_post" | "web_put" | "web_patch" | "web_delete" => {
+            "web_get" | "web_post" | "web_put" | "web_patch" | "web_delete" | "web_options" => {
                 need(3, 3)?;
                 let method = match n {
                     "web_get" => "GET",
                     "web_post" => "POST",
                     "web_put" => "PUT",
                     "web_patch" => "PATCH",
-                    _ => "DELETE",
+                    "web_delete" => "DELETE",
+                    _ => "OPTIONS",
                 };
                 web::register_route(&a[0], &Value::Str(method.into()), &a[1], &a[2], line)
             }
@@ -3719,7 +3720,7 @@ fn banner() -> String {
     format!("Kova {}  |  {}", VERSION, WATERMARK)
 }
 fn help() -> String {
-    format!("Kova {} - a small programming language with a native web toolkit\n{}\n\nUsage:\n  kova FILE.kova          run a program\n  kova --check FILE.kova  check syntax without running\n  kova --repl             interactive mode\n  kova                    run the built-in demo\n  kova --version          show the version\n  kova --about            about this language\n\nWeb toolkit (in .kova programs): web_app, web_get, web_post, web_static, web_listen\nRun `cargo run --release -- examples/site.kova` for a working site.\n",VERSION,WATERMARK)
+    format!("Kova {} - a small programming language with a native web toolkit\n{}\n\nUsage:\n  kova FILE.kova          run a program\n  kova --check FILE.kova  check syntax without running\n  kova --repl             interactive mode\n  kova                    run the built-in demo\n  kova --version          show the version\n  kova --about            about this language\n\nWeb toolkit (in .kova programs): web_app, web_route, web_get, web_post, web_options, web_static, web_listen\nRun `cargo run --release -- examples/site.kova` for a working site.\n",VERSION,WATERMARK)
 }
 const DEMO: &str = r#"let name = "World"
 print "Hello,", name + "!"

@@ -51,6 +51,13 @@ pub(super) fn app() -> Value {
     }))))
 }
 
+fn supported_route_method(method: &str) -> bool {
+    matches!(
+        method,
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
+    )
+}
+
 pub(super) fn register_route(
     app: &Value,
     method: &Value,
@@ -62,10 +69,10 @@ pub(super) fn register_route(
         return Err(err(line, "expected an app made with web_app()"));
     };
     let method = show(method, false).to_ascii_uppercase();
-    if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
+    if !supported_route_method(&method) {
         return Err(err(
             line,
-            "web_route() supports GET, POST, PUT, PATCH, and DELETE",
+            "web_route() supports GET, POST, PUT, PATCH, DELETE, and OPTIONS",
         ));
     }
     let Value::Str(path) = path else {
@@ -764,6 +771,13 @@ fn serve_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supports_options_for_preflight_routes() {
+        assert!(supported_route_method("OPTIONS"));
+        assert!(supported_route_method("GET"));
+        assert!(!supported_route_method("TRACE"));
+    }
 
     #[test]
     fn parses_query_and_form_pairs_with_decoding() {

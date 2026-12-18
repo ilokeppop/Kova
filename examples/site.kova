@@ -13,12 +13,17 @@ func greet(request)
 end
 
 func echo(request)
-  return web_json({"received": request.json, "ok": true}, 201)
+  return web_response({"received": request.json, "ok": true}, 201, "application/json; charset=utf-8", {"access-control-allow-origin": "http://localhost:5173"})
+end
+
+func preflight(request)
+  return web_response("", 204, "text/plain", {"access-control-allow-origin": "http://localhost:5173", "access-control-allow-methods": "POST, OPTIONS", "access-control-allow-headers": "Content-Type"})
 end
 
 web_get(app, "/", home)
 web_get(app, "/hello/:name", greet)
 web_post(app, "/api/echo", echo)
+web_options(app, "/api/echo", preflight)
 web_static(app, "/assets", "site/public")
 
 print "Starting the Kova example site at http://127.0.0.1:8080"
