@@ -141,7 +141,7 @@ end
 
 Implemented syntax includes variables and constants; numbers, text, booleans, null, lists and dictionaries; arithmetic, comparisons, membership and boolean operators; `if / elif / else`, `while`, `for`, `repeat`, `break` and `continue`; named functions and expression lambdas; `try / catch / throw`; imports; f-text interpolation; and syntax-check, REPL, and demo modes.
 
-The built-in library includes common text and numeric helpers, list/dictionary operations, `map`, `filter`, `reduce`, file I/O, JSON, environment access, regular expressions, time utilities, HTTP requests, and Discord/Telegram bot APIs.
+The built-in library includes common text and numeric helpers, list/dictionary operations, `map`, `filter`, `reduce`, file I/O, JSON, environment access, regular expressions, time utilities, outbound HTTP requests, a native web server, and Discord/Telegram bot APIs.
 
 ## HTTP requests
 
@@ -157,6 +157,38 @@ end
 
 let created = http_post("https://api.example.com/items", {"name": "Kova"})
 ```
+
+## Build websites with Kova
+
+Kova can serve small websites and JSON APIs directly. Create an app with `web_app()`, register GET/POST/PUT/PATCH/DELETE handlers using `web_get`, `web_post`, `web_put`, `web_patch`, `web_delete`, or the generic `web_route(app, method, path, handler)`, then start it with `web_listen(app, port)` or `web_listen(app, host, port)`. Route callbacks take one request dictionary and may return HTML/text, a JSON-compatible value, or a response made with a helper.
+
+Request dictionaries contain `method`, `path`, `query`, `params`, `headers`, `body`, `json`, and `form`. Paths support named segments such as `/users/:id`; query strings and URL-encoded forms are decoded. Use `web_html(body, status?)`, `web_text(body, status?)`, `web_json(value, status?)`, `web_response(body, status?, content_type?, headers?)`, and `web_redirect(url, status?)` to control responses. A plain returned string is HTML; a returned list or dictionary is JSON. `html_escape(value)` escapes text before interpolating user input into HTML.
+
+Mount a directory with `web_static(app, "/assets", "public")`. Kova checks canonical paths to block traversal outside the configured folder and serves common web MIME types. The current server is synchronous, handles one request at a time, accepts request bodies up to 1 MiB and static/response bodies up to 10 MiB, and serves HTTP only. For public deployment, put it behind a TLS-terminating reverse proxy; use a managed web host or reverse proxy for HTTPS, concurrent workloads, and production hardening. `web_stop(app)` can stop the listener from a route handler.
+
+```text
+let app = web_app()
+
+func home(request)
+  let name = "visitor"
+  if "name" in request.query then
+    name = html_escape(request.query.name)
+  end
+  return web_html("<h1>Hello, " + name + "</h1>")
+end
+
+func create(request)
+  return web_json({"created": true, "data": request.json}, 201)
+end
+
+web_get(app, "/", home)
+web_get(app, "/users/:id", fn(request) -> web_json({"id": request.params.id}))
+web_post(app, "/api/items", create)
+web_static(app, "/assets", "public")
+web_listen(app, "127.0.0.1", 8080)
+```
+
+Try the complete example from the repository root with `cargo run --release -- examples/site.kova`, then open `http://127.0.0.1:8080`. The example also serves `examples/site/public/site.css` and exposes a JSON echo endpoint at `POST /api/echo`.
 
 ## Discord and Telegram bots
 
@@ -191,9 +223,10 @@ Some less-common legacy built-ins may not yet be available. The earlier Python i
 - `examples/guess.kova` — loops and input
 - `examples/files.kova` — file access
 - `examples/modules.kova` and `examples/mathlib.kova` — imports and functions
+- `examples/site.kova` and `examples/site/public/site.css` — routes, JSON, and static files
 
 Run one with `kova examples/hello.kova` or `cargo run --release -- examples/hello.kova`.
 
 ## Watermark and project information
 
-The author watermark is intentionally retained as **Made By Nibir Baruah**. It appears in the command banner, `--version`, `--about`, and `about()`; the current Rust version is `2.0.1`. The Kova website is [kovacode.vercel.app](https://kovacode.vercel.app).
+The author watermark is intentionally retained as **Made By Nibir Baruah**. It appears in the command banner, `--version`, `--about`, and `about()`; the current Rust version is `2.1.0`. The Kova website is [kovacode.vercel.app](https://kovacode.vercel.app).

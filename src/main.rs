@@ -13,8 +13,10 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
+mod web;
+use web::WebHandle;
 
-const VERSION: &str = "2.0.1";
+const VERSION: &str = "2.1.0";
 const AUTHOR: &str = "Nibir Baruah";
 const WATERMARK: &str = "Made By Nibir Baruah";
 const MAX_STEPS: usize = 2_000_000;
@@ -72,6 +74,7 @@ enum Value {
     Dict(Rc<RefCell<Vec<(Value, Value)>>>),
     Func(Rc<Function>),
     Bot(BotHandle),
+    Web(WebHandle),
 }
 #[derive(Clone, Debug)]
 struct Function {
@@ -217,6 +220,7 @@ fn show(v: &Value, nested: bool) -> String {
         ),
         Value::Func(f) => format!("<function {}>", f.name),
         Value::Bot(b) => format!("<{} bot>", b.0.borrow().platform),
+        Value::Web(_) => "<web server>".into(),
     }
 }
 fn number_string(n: f64) -> String {
@@ -233,6 +237,7 @@ fn same(a: &Value, b: &Value) -> bool {
         (Value::Num(x), Value::Num(y)) => x == y,
         (Value::Str(x), Value::Str(y)) => x == y,
         (Value::Bot(x), Value::Bot(y)) => Rc::ptr_eq(&x.0, &y.0),
+        (Value::Web(x), Value::Web(y)) => web::same_handle(x, y),
         (Value::List(x), Value::List(y)) => {
             Rc::ptr_eq(x, y)
                 || (x.borrow().len() == y.borrow().len()
@@ -618,6 +623,7 @@ fn escape_html(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 fn embed_object(emb: &Value, line: usize) -> KResult<JsonValue> {
     if !matches!(emb, Value::Str(_) | Value::Dict(_)) {
@@ -2852,6 +2858,37 @@ impl Interpreter {
             }
         };
         match n {
+            "web_app" | "web_server" => {
+                need(0, 0)?;
+                Ok(web::app())
+            }
+            "web_route" => {
+                need(4, 4)?;
+                web::register_route(&a[0], &a[1], &a[2], &a[3], line)
+            }
+            "web_get" | "web_post" | "web_put" | "web_patch" | "web_delete" => {
+                need(3, 3)?;
+                let method = match n {
+                    "web_get" => "GET",
+                    "web_post" => "POST",
+                    "web_put" => "PUT",
+                    "web_patch" => "PATCH",
+                    _ => "DELETE",
+                };
+                web::register_route(&a[0], &Value::Str(method.into()), &a[1], &a[2], line)
+            }
+            "web_static" => {
+                need(3, 3)?;
+                web::register_static(&a[0], &a[1], &a[2], &self.base, line)
+            }
+            "web_listen" => web::listen(self, &a, line),
+            "web_stop" => {
+                need(1, 1)?;
+                web::stop(&a[0], line)
+            }
+            "web_html" | "web_text" | "web_json" | "web_redirect" | "web_response" => {
+                web::make_response(n, &a, line)
+            }
             "http_get" => {
                 need(1, 2)?;
                 http_value("GET", &text(0), a.get(1), None, Duration::from_secs(30))
@@ -3036,6 +3073,10 @@ impl Interpreter {
                 need(0, 0)?;
                 Ok(Value::Str(WATERMARK.into()))
             }
+            "html_escape" | "escape_html" => {
+                need(1, 1)?;
+                Ok(Value::Str(escape_html(&text(0))))
+            }
             "len" => {
                 need(1, 1)?;
                 Ok(Value::Num(
@@ -3068,6 +3109,7 @@ impl Interpreter {
                         Value::Dict(_) => "dict",
                         Value::Func(_) => "function",
                         Value::Bot(_) => "bot",
+                        Value::Web(_) => "web server",
                     }
                     .into(),
                 ))
@@ -3634,6 +3676,7 @@ fn to_json(v: &Value) -> JsonValue {
         }
         Value::Func(_) => json!("<function>"),
         Value::Bot(_) => json!("<bot>"),
+        Value::Web(_) => json!("<web server>"),
     }
 }
 fn from_json(v: JsonValue) -> Value {
@@ -3676,7 +3719,7 @@ fn banner() -> String {
     format!("Kova {}  |  {}", VERSION, WATERMARK)
 }
 fn help() -> String {
-    format!("Kova {} - a tiny programming language\n{}\n\nUsage:\n  kova FILE.kova          run a program\n  kova --check FILE.kova  check syntax without running\n  kova --repl             interactive mode\n  kova                    run the built-in demo\n  kova --version          show the version\n  kova --about            about this language\n",VERSION,WATERMARK)
+    format!("Kova {} - a small programming language with a native web toolkit\n{}\n\nUsage:\n  kova FILE.kova          run a program\n  kova --check FILE.kova  check syntax without running\n  kova --repl             interactive mode\n  kova                    run the built-in demo\n  kova --version          show the version\n  kova --about            about this language\n\nWeb toolkit (in .kova programs): web_app, web_get, web_post, web_static, web_listen\nRun `cargo run --release -- examples/site.kova` for a working site.\n",VERSION,WATERMARK)
 }
 const DEMO: &str = r#"let name = "World"
 print "Hello,", name + "!"
@@ -3821,7 +3864,7 @@ fn main() {
         }
         "--about" => {
             println!(
-                "{}\nA programming language built from scratch in Rust.\nCreated by {}.",
+                "{}\nA programming language built from scratch in Rust, with a native synchronous web toolkit.\nCreated by {}.",
                 banner(),
                 AUTHOR
             );
