@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod web;
 use web::WebHandle;
 
-const VERSION: &str = "2.3.0";
+const VERSION: &str = "2.4.0";
 const AUTHOR: &str = "Nibir Baruah";
 const WATERMARK: &str = "Made By Nibir Baruah";
 const MAX_STEPS: usize = 2_000_000;
@@ -416,6 +416,29 @@ fn http_value(
     let (status, text, parsed, hdrs) =
         network_request(&client, method, url, &hs, payload, timeout).map_err(|e| err(1, e))?;
     Ok(http_response_value(status, text, parsed, hdrs))
+}
+
+fn validate_https_url(url: &str) -> Result<(), String> {
+    let parsed =
+        reqwest::Url::parse(url).map_err(|error| format!("invalid HTTPS URL: {}", error))?;
+    if parsed.scheme() != "https" {
+        return Err("HTTPS API URL must use the https:// scheme".into());
+    }
+    if parsed.host_str().is_none() {
+        return Err("HTTPS API URL must include a host".into());
+    }
+    Ok(())
+}
+
+fn https_value(
+    method: &str,
+    url: &str,
+    headers: Option<&Value>,
+    body: Option<&Value>,
+    timeout: Duration,
+) -> KResult<Value> {
+    validate_https_url(url).map_err(|message| err(1, message))?;
+    http_value(method, url, headers, body, timeout)
 }
 fn bot_new(platform: &str, token: Option<&str>, intents: Option<u64>) -> KResult<Value> {
     let names = if platform == "telegram" {
@@ -2918,6 +2941,33 @@ impl Interpreter {
                 )
                 .map_err(|e| err(line, e.msg))
             }
+            "https_get" => {
+                need(1, 2)?;
+                https_value("GET", &text(0), a.get(1), None, Duration::from_secs(30))
+                    .map_err(|e| err(line, e.msg))
+            }
+            "https_post" => {
+                need(1, 3)?;
+                https_value(
+                    "POST",
+                    &text(0),
+                    a.get(2),
+                    a.get(1),
+                    Duration::from_secs(30),
+                )
+                .map_err(|e| err(line, e.msg))
+            }
+            "https" => {
+                need(2, 4)?;
+                https_value(
+                    &text(0),
+                    &text(1),
+                    a.get(3),
+                    a.get(2),
+                    Duration::from_secs(30),
+                )
+                .map_err(|e| err(line, e.msg))
+            }
             "discord_webhook" => {
                 need(2, 2)?;
                 let body = Value::Dict(Rc::new(RefCell::new(vec![(
@@ -3721,7 +3771,7 @@ fn banner() -> String {
     format!("Kova {}  |  {}", VERSION, WATERMARK)
 }
 fn help() -> String {
-    format!("Kova {} - a small programming language with a native web toolkit\n{}\n\nUsage:\n  kova FILE.kova          run a program\n  kova --check FILE.kova  check syntax without running\n  kova --repl             interactive mode\n  kova                    run the built-in demo\n  kova --version          show the version\n  kova --about            about this language\n\nWeb toolkit (in .kova programs): web_app, web_route, web_get, web_post, web_options, web_static, web_listen, web_listen_tls\nRun `cargo run --release -- examples/site.kova` for a working site.\n",VERSION,WATERMARK)
+    format!("Kova {} - a small programming language with a native web toolkit\n{}\n\nUsage:\n  kova FILE.kova          run a program\n  kova --check FILE.kova  check syntax without running\n  kova --repl             interactive mode\n  kova                    run the built-in demo\n  kova --version          show the version\n  kova --about            about this language\n\nWeb toolkit (in .kova programs): web_app, web_route, web_get, web_post, web_options, web_static, web_listen, web_listen_tls\nHTTPS API client (in .kova programs): https_get, https_post, https\nRun `cargo run --release -- examples/site.kova` for a working site.\n",VERSION,WATERMARK)
 }
 const DEMO: &str = r#"let name = "World"
 print "Hello,", name + "!"
@@ -3954,6 +4004,29 @@ mod tests {
             value_field(&response, "ok"),
             Some(Value::Bool(false))
         ));
+    }
+
+    #[test]
+    fn https_api_requires_a_valid_https_url() {
+        assert!(validate_https_url("https://api.example.com/v1/status").is_ok());
+        assert!(validate_https_url("http://api.example.com/v1/status").is_err());
+        assert!(validate_https_url("not a URL").is_err());
+        assert!(https_value(
+            "GET",
+            "http://127.0.0.1:1/should-not-connect",
+            None,
+            None,
+            Duration::from_secs(1)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn https_api_builtins_parse_in_kova_programs() {
+        let source = "let a = https_get(\"https://api.example.com\")\nlet b = https_post(\"https://api.example.com\", {\"ok\": true})\nlet c = https(\"PATCH\", \"https://api.example.com\", {\"ok\": true})\n";
+        let tokens = lex(source).unwrap();
+        let mut parser = Parser::new(tokens);
+        assert!(parser.parse().is_ok());
     }
 
     #[test]

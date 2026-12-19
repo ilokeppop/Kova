@@ -141,11 +141,13 @@ end
 
 Implemented syntax includes variables and constants; numbers, text, booleans, null, lists and dictionaries; arithmetic, comparisons, membership and boolean operators; `if / elif / else`, `while`, `for`, `repeat`, `break` and `continue`; named functions and expression lambdas; `try / catch / throw`; imports; f-text interpolation; and syntax-check, REPL, and demo modes.
 
-The built-in library includes common text and numeric helpers, list/dictionary operations, `map`, `filter`, `reduce`, file I/O, JSON, environment access, regular expressions, time utilities, outbound HTTP requests, a native web server, and Discord/Telegram bot APIs.
+The built-in library includes common text and numeric helpers, list/dictionary operations, `map`, `filter`, `reduce`, file I/O, JSON, environment access, regular expressions, time utilities, outbound HTTP and HTTPS-only API requests, a native web server, and Discord/Telegram bot APIs.
 
 ## HTTP requests
 
-`http_get(url, headers?)`, `http_post(url, body?, headers?)`, and `http(method, url, body?, headers?)` return a dictionary with `status`, `ok`, `body`, `json`, and lower-case `headers` fields. Dictionary/list request bodies are sent as JSON; other bodies are sent as text. HTTP error responses (such as 404) are returned normally, while connection and timeout errors raise a Kova runtime error. `discord_webhook(url, text)` posts a Discord webhook message and returns its HTTP status.
+`http_get(url, headers?)`, `http_post(url, body?, headers?)`, and `http(method, url, body?, headers?)` accept HTTP or HTTPS URLs. The HTTPS-only counterparts `https_get(url, headers?)`, `https_post(url, body?, headers?)`, and `https(method, url, body?, headers?)` require a valid `https://` URL and reject plaintext HTTP before connecting. They use the system/web PKI roots through Kova's Rustls-backed client and validate the server certificate; they do not provide an option to disable certificate verification.
+
+All request helpers return a dictionary with `status`, `ok`, `body`, `json`, and lower-case `headers` fields. Dictionary/list request bodies are sent as JSON; other bodies are sent as text. HTTP error responses (such as 404) are returned normally, while connection and timeout errors raise a Kova runtime error. `discord_webhook(url, text)` posts a Discord webhook message and returns its HTTP status.
 
 ```text
 let response = http_get("https://api.example.com/status")
@@ -156,6 +158,10 @@ else
 end
 
 let created = http_post("https://api.example.com/items", {"name": "Kova"})
+
+# HTTPS-only client: fails immediately if the URL uses http://
+let secure_response = https_get("https://api.example.com/status", {"accept": "application/json"})
+let secure_created = https_post("https://api.example.com/items", {"name": "Kova"})
 ```
 
 ## Build websites with Kova
@@ -241,9 +247,10 @@ Some less-common legacy built-ins may not yet be available. The earlier Python i
 - `examples/modules.kova` and `examples/mathlib.kova` — imports and functions
 - `examples/site.kova` and `examples/site/public/site.css` — routes, JSON, and static files
 - `examples/https_site.kova` — native HTTPS server using local PEM certificate/key files
+- `examples/https_api.kova` — verified HTTPS API request with `https_get`
 
 Run one with `kova examples/hello.kova` or `cargo run --release -- examples/hello.kova`.
 
 ## Watermark and project information
 
-The author watermark is intentionally retained as **Made By Nibir Baruah**. It appears in the command banner, `--version`, `--about`, and `about()`; the current Rust version is `2.3.0`. The Kova website is [kovacode.vercel.app](https://kovacode.vercel.app).
+The author watermark is intentionally retained as **Made By Nibir Baruah**. It appears in the command banner, `--version`, `--about`, and `about()`; the current Rust version is `2.4.0`. The Kova website is [kovacode.vercel.app](https://kovacode.vercel.app).

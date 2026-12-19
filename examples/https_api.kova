@@ -1,0 +1,9 @@
+let response = https_get("https://api.github.com/repos/ilokeppop/Kova", {"accept": "application/vnd.github+json"})
+
+print "HTTP status:", response.status
+if response.ok then
+  print "Repository:", response.json.full_name
+  print "Description:", response.json.description
+else
+  print "API error:", response.body
+end
