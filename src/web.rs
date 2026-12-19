@@ -1,6 +1,8 @@
 use super::*;
 use std::io::Read;
-use tiny_http::{Header, Request, Response as HttpResponse, Server as HttpServer, StatusCode};
+use tiny_http::{
+    Header, Request, Response as HttpResponse, Server as HttpServer, SslConfig, StatusCode,
+};
 
 const MAX_REQUEST_BODY: usize = 1_048_576;
 const MAX_STATIC_FILE: usize = 10_485_760;
@@ -413,6 +415,7 @@ fn request_value(
     let values = vec![
         ("method", Value::Str(method.to_owned())),
         ("path", Value::Str(path.to_owned())),
+        ("secure", Value::Bool(request.secure())),
         ("query", query),
         ("params", params),
         ("headers", string_dict(headers)),
@@ -567,6 +570,116 @@ pub(super) fn listen(interpreter: &mut Interpreter, args: &[Value], line: usize)
         2 => ("127.0.0.1".to_owned(), port_value(&args[1], line)?),
         _ => (show(&args[1], false), port_value(&args[2], line)?),
     };
+    listen_with_transport(interpreter, handle, &host, port, None, line)
+}
+
+pub(super) fn listen_tls(
+    interpreter: &mut Interpreter,
+    args: &[Value],
+    line: usize,
+) -> KResult<Value> {
+    if args.len() != 4 && args.len() != 5 {
+        return Err(err(
+            line,
+            "web_listen_tls() expects app, port, certificate, key or app, host, port, certificate, key",
+        ));
+    }
+    let Value::Web(handle) = &args[0] else {
+        return Err(err(
+            line,
+            "web_listen_tls() needs an app made with web_app()",
+        ));
+    };
+    let (host, port, cert_index, key_index) = if args.len() == 4 {
+        ("127.0.0.1".to_owned(), port_value(&args[1], line)?, 2, 3)
+    } else {
+        (show(&args[1], false), port_value(&args[2], line)?, 3, 4)
+    };
+    let certificate = read_tls_file(interpreter, &args[cert_index], "certificate", line)?;
+    let private_key = read_tls_file(interpreter, &args[key_index], "private key", line)?;
+    validate_tls_certificate(&certificate, line)?;
+    validate_tls_private_key(&private_key, line)?;
+    let tls = SslConfig {
+        certificate,
+        private_key,
+    };
+    listen_with_transport(interpreter, handle, &host, port, Some(tls), line)
+}
+
+fn read_tls_file(
+    interpreter: &Interpreter,
+    value: &Value,
+    label: &str,
+    line: usize,
+) -> KResult<Vec<u8>> {
+    let Value::Str(path) = value else {
+        return Err(err(line, format!("TLS {} path must be text", label)));
+    };
+    let path = Path::new(path);
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        interpreter.base.join(path)
+    };
+    fs::read(&resolved).map_err(|error| {
+        err(
+            line,
+            format!(
+                "could not read TLS {} '{}': {}",
+                label,
+                resolved.display(),
+                error
+            ),
+        )
+    })
+}
+
+fn validate_tls_certificate(certificate: &[u8], line: usize) -> KResult<()> {
+    let mut pem = certificate;
+    let certificates = rustls_pemfile::certs(&mut pem)
+        .map_err(|_| err(line, "TLS certificate PEM is malformed"))?;
+    if certificates.is_empty() {
+        return Err(err(line, "TLS certificate PEM contains no certificates"));
+    }
+    Ok(())
+}
+
+fn validate_tls_private_key(private_key: &[u8], line: usize) -> KResult<()> {
+    let mut pkcs8_pem = private_key;
+    let pkcs8_keys = rustls_pemfile::pkcs8_private_keys(&mut pkcs8_pem).map_err(|_| {
+        err(
+            line,
+            "TLS private key PEM is malformed or unsupported; use an unencrypted PKCS#8 or RSA PKCS#1 PEM key",
+        )
+    })?;
+    if !pkcs8_keys.is_empty() {
+        return Ok(());
+    }
+
+    let mut rsa_pem = private_key;
+    let rsa_keys = rustls_pemfile::rsa_private_keys(&mut rsa_pem).map_err(|_| {
+        err(
+            line,
+            "TLS private key PEM is malformed or unsupported; use an unencrypted PKCS#8 or RSA PKCS#1 PEM key",
+        )
+    })?;
+    if rsa_keys.is_empty() {
+        return Err(err(
+            line,
+            "TLS private key PEM contains no supported key; use an unencrypted PKCS#8 or RSA PKCS#1 PEM key",
+        ));
+    }
+    Ok(())
+}
+
+fn listen_with_transport(
+    interpreter: &mut Interpreter,
+    handle: &WebHandle,
+    host: &str,
+    port: u16,
+    tls: Option<SslConfig>,
+    line: usize,
+) -> KResult<Value> {
     if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
         return Err(err(line, "IPv6 host must be enclosed in brackets"));
     }
@@ -579,14 +692,23 @@ pub(super) fn listen(interpreter: &mut Interpreter, args: &[Value], line: usize)
         state.started = true;
         state.stop.store(false, Ordering::Relaxed);
     }
-    let server = match HttpServer::http(&address) {
+    let secure = tls.is_some();
+    let server = match tls {
+        Some(config) => HttpServer::https(&address, config),
+        None => HttpServer::http(&address),
+    };
+    let server = match server {
         Ok(server) => server,
-        Err(e) => {
+        Err(error) => {
             handle.0.borrow_mut().started = false;
-            return Err(err(line, format!("could not listen on {}: {}", address, e)));
+            return Err(err(
+                line,
+                format!("could not listen on {}: {}", address, error),
+            ));
         }
     };
-    println!("Kova web server listening at http://{}", address);
+    let scheme = if secure { "https" } else { "http" };
+    println!("Kova web server listening at {}://{}", scheme, address);
     loop {
         if handle.0.borrow().stop.load(Ordering::Relaxed) {
             break;
@@ -594,9 +716,9 @@ pub(super) fn listen(interpreter: &mut Interpreter, args: &[Value], line: usize)
         let request = match server.recv_timeout(Duration::from_millis(100)) {
             Ok(Some(request)) => request,
             Ok(None) => continue,
-            Err(e) => {
+            Err(error) => {
                 handle.0.borrow_mut().started = false;
-                return Err(err(line, format!("web server error: {}", e)));
+                return Err(err(line, format!("web server error: {}", error)));
             }
         };
         serve_request(interpreter, handle, request, line);
@@ -604,6 +726,7 @@ pub(super) fn listen(interpreter: &mut Interpreter, args: &[Value], line: usize)
     handle.0.borrow_mut().started = false;
     Ok(Value::Null)
 }
+
 fn port_value(value: &Value, line: usize) -> KResult<u16> {
     match value {
         Value::Num(n) if n.is_finite() && n.fract() == 0.0 && (1.0..=65535.0).contains(n) => {
@@ -777,6 +900,22 @@ mod tests {
         assert!(supported_route_method("OPTIONS"));
         assert!(supported_route_method("GET"));
         assert!(!supported_route_method("TRACE"));
+    }
+
+    #[test]
+    fn malformed_tls_pem_returns_errors_before_backend_startup() {
+        assert!(validate_tls_certificate(b"", 1).is_err());
+        assert!(validate_tls_certificate(
+            b"-----BEGIN CERTIFICATE-----\nnot-base64!\n-----END CERTIFICATE-----\n",
+            1
+        )
+        .is_err());
+        assert!(validate_tls_private_key(b"", 1).is_err());
+        assert!(validate_tls_private_key(
+            b"-----BEGIN PRIVATE KEY-----\nnot-base64!\n-----END PRIVATE KEY-----\n",
+            1
+        )
+        .is_err());
     }
 
     #[test]

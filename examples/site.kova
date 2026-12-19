@@ -13,7 +13,7 @@ func greet(request)
 end
 
 func echo(request)
-  return web_response({"received": request.json, "ok": true}, 201, "application/json; charset=utf-8", {"access-control-allow-origin": "http://localhost:5173"})
+  return web_response({"received": request.json, "ok": true, "secure": request.secure}, 201, "application/json; charset=utf-8", {"access-control-allow-origin": "http://localhost:5173"})
 end
 
 func preflight(request)

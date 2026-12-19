@@ -1,0 +1,15 @@
+let app = web_app()
+
+func home(request)
+  return web_html("<!doctype html><html><head><meta charset=\"utf-8\"><title>Kova HTTPS</title></head><body><main><h1>Secure by default</h1><p>This page is served over HTTPS by Kova's native TLS listener.</p></main></body></html>")
+end
+
+func security(request)
+  return web_json({"secure": request.secure})
+end
+
+web_get(app, "/", home)
+web_get(app, "/api/security", security)
+
+print "Starting Kova HTTPS example at https://127.0.0.1:8443"
+web_listen_tls(app, "127.0.0.1", 8443, "localhost-cert.pem", "localhost-key.pem")

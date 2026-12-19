@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod web;
 use web::WebHandle;
 
-const VERSION: &str = "2.2.0";
+const VERSION: &str = "2.3.0";
 const AUTHOR: &str = "Nibir Baruah";
 const WATERMARK: &str = "Made By Nibir Baruah";
 const MAX_STEPS: usize = 2_000_000;
@@ -2883,6 +2883,7 @@ impl Interpreter {
                 web::register_static(&a[0], &a[1], &a[2], &self.base, line)
             }
             "web_listen" => web::listen(self, &a, line),
+            "web_listen_tls" => web::listen_tls(self, &a, line),
             "web_stop" => {
                 need(1, 1)?;
                 web::stop(&a[0], line)
@@ -3720,7 +3721,7 @@ fn banner() -> String {
     format!("Kova {}  |  {}", VERSION, WATERMARK)
 }
 fn help() -> String {
-    format!("Kova {} - a small programming language with a native web toolkit\n{}\n\nUsage:\n  kova FILE.kova          run a program\n  kova --check FILE.kova  check syntax without running\n  kova --repl             interactive mode\n  kova                    run the built-in demo\n  kova --version          show the version\n  kova --about            about this language\n\nWeb toolkit (in .kova programs): web_app, web_route, web_get, web_post, web_options, web_static, web_listen\nRun `cargo run --release -- examples/site.kova` for a working site.\n",VERSION,WATERMARK)
+    format!("Kova {} - a small programming language with a native web toolkit\n{}\n\nUsage:\n  kova FILE.kova          run a program\n  kova --check FILE.kova  check syntax without running\n  kova --repl             interactive mode\n  kova                    run the built-in demo\n  kova --version          show the version\n  kova --about            about this language\n\nWeb toolkit (in .kova programs): web_app, web_route, web_get, web_post, web_options, web_static, web_listen, web_listen_tls\nRun `cargo run --release -- examples/site.kova` for a working site.\n",VERSION,WATERMARK)
 }
 const DEMO: &str = r#"let name = "World"
 print "Hello,", name + "!"
