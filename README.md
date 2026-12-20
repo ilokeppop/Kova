@@ -11,7 +11,7 @@
   <a href="https://github.com/ilokeppop/Kova"><img src="https://img.shields.io/badge/Source-GitHub-24292f?style=for-the-badge&logo=github" alt="Kova source on GitHub"></a>
 </p>
 
-> **Official website:** [kovacode.vercel.app](https://kovacode.vercel.app)
+> **Official website:** [kovacode.vercel.app](https://kova.devs.surf)
 
 Kova is a small programming language with a native Rust interpreter. The original Python interpreter has been replaced by a compiled Rust executable; build once in release mode and run `.kova` programs directly.
 
