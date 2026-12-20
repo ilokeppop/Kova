@@ -253,4 +253,16 @@ Run one with `kova examples/hello.kova` or `cargo run --release -- examples/hell
 
 ## Watermark and project information
 
-The author watermark is intentionally retained as **Made By Nibir Baruah**. It appears in the command banner, `--version`, `--about`, and `about()`; the current Rust version is `2.4.0`. The Kova website is [kovacode.vercel.app](https://kovacode.vercel.app).
+Credits :
+
+Main Dev and Tester : Nibir Baruah
+Friends ---------•--------- 00000
+
+### People Who helped me through this journey and encouraged me
+
+1. Pratyaksh Das
+2. Nabam Loma
+3. Horsh Raja
+4. Henrietta who $&₹^¥$€ with Kritishankar and had a baby
+5. Muyank Bhattapoop
+
