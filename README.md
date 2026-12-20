@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://kovacode.vercel.app"><img src="assets/kova-mark.svg" width="88" alt="Kova logo"></a>
+  <a href="https://kova.devs.surf"><img src="assets/kova-mark.svg" width="88" alt="Kova logo"></a>
 </p>
 
 <h1 align="center">Kova</h1>
@@ -7,7 +7,7 @@
 <p align="center"><strong>Made By Nibir Baruah</strong></p>
 
 <p align="center">
-  <a href="https://kovacode.vercel.app"><img src="https://img.shields.io/badge/Website-kovacode.vercel.app-b7f36b?style=for-the-badge&logo=vercel&logoColor=090c09" alt="Kova website: kovacode.vercel.app"></a>
+  <a href="https://kova.devs.surf"><img src="https://img.shields.io/badge/Website-kovacode.vercel.app-b7f36b?style=for-the-badge&logo=vercel&logoColor=090c09" alt="Kova website: kova.devs.surf"></a>
   <a href="https://github.com/ilokeppop/Kova"><img src="https://img.shields.io/badge/Source-GitHub-24292f?style=for-the-badge&logo=github" alt="Kova source on GitHub"></a>
 </p>
 
